@@ -15,7 +15,7 @@ import kotlinx.serialization.json.Json
 /** Only random identifiers and authenticated ciphertext reach SQLite, including its journal. */
 internal class DiaryDatabase(context: Context, private val testKey: SecretKey? = null) :
     SQLiteOpenHelper(context, "private_diary.db", null, 1) {
-    private val json = Json
+    private val json = Json { encodeDefaults = true }
     private val key: SecretKey by lazy { testKey ?: loadKey() }
 
     override fun onCreate(db: SQLiteDatabase) {

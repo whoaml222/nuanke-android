@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.1
+
+- Fix omitted default diary dates changing on a later reload: persist all fields explicitly and recover missing legacy dates from creation timestamps.
+- Record each new diary's current local date and 24-hour time once; allow independent manual date/time changes without later edits resetting them.
+- Backfill older entries from their original creation timestamp without changing selected dates; persist time through encrypted backups and restores.
+- Group entries by date and sort by recorded time, with clear time badges, a persistent write action, search clearing and responsive editor controls.
+- Separate recording time, save status and writing area; dismiss time/date dialogs when leaving the editor or locking the diary.
+- Add midnight, time validation, migration/retry, sorting, persistence and encrypted-backup regression coverage; no new permissions or networking.
+
 ## 0.3.0
 
 - Add private diary with optional titles, backdating, moods/tags, search, month/day filters and focus-stat snapshots.

@@ -45,7 +45,12 @@ class DiaryRepository internal constructor(private val context: Context, private
     suspend fun load() = withContext(Dispatchers.IO) {
         mutex.withLock {
             if (!loaded) {
-                val records = db.entries()
+                val previous = db.entries()
+                val records = previous.map { it.withRecordedTime() }
+                // Persist the first local-time interpretation atomically, before exposing entries.
+                // Future time-zone changes and reloads must not move a recorded moment.
+                val migrated = records.filterIndexed { index, entry -> entry != previous[index] }
+                if (migrated.isNotEmpty()) db.transaction { migrated.forEach(db::write) }
                 synchronized(stateLock) { mutableEntries.value = records; loaded = true }
             }
             flushLocked()
@@ -60,7 +65,7 @@ class DiaryRepository internal constructor(private val context: Context, private
     }
 
     fun create(): String {
-        val entry = DiaryEntry()
+        val entry = DiaryEntry.create()
         synchronized(stateLock) {
             check(loaded && mutableEntries.value.size < 10_000)
             mutableEntries.value = listOf(entry) + mutableEntries.value
@@ -73,7 +78,8 @@ class DiaryRepository internal constructor(private val context: Context, private
         synchronized(stateLock) {
             check(loaded)
             val current = mutableEntries.value.firstOrNull { it.id == id } ?: return
-            val next = transform(current).copy(id = id, updatedAt = System.currentTimeMillis()).validated()
+            val next = transform(current).copy(id = id, createdAt = current.createdAt, updatedAt = System.currentTimeMillis())
+                .withRecordedTime().validated()
             val textSize = mutableEntries.value.sumOf {
                 val item = if (it.id == id) next else it
                 item.title.length.toLong() + item.body.length + item.mood.length + item.tags.length
@@ -204,7 +210,7 @@ class DiaryRepository internal constructor(private val context: Context, private
                             require(bounds.outWidth in 1..1600 && bounds.outHeight in 1..1600)
                             UUID.randomUUID().toString().also { db.putPhoto(it, photo) }
                         }
-                        entry.copy(photos = newPhotoIds).also { db.write(it); imported.add(it) }
+                        entry.copy(photos = newPhotoIds).withRecordedTime().also { db.write(it); imported.add(it) }
                     }
                 }
                 synchronized(stateLock) { mutableEntries.value = mutableEntries.value + imported }

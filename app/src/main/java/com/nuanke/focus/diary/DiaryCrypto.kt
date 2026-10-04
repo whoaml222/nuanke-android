@@ -26,7 +26,7 @@ object DiaryCrypto {
     private val backupHeader = "NUANKE-DIARY-1".toByteArray(Charsets.US_ASCII)
     const val MAX_BACKUP = 64 * 1024 * 1024
     const val MAX_PHOTO = 1536 * 1024
-    private val json = Json { ignoreUnknownKeys = false }
+    private val json = Json { ignoreUnknownKeys = false; encodeDefaults = true }
 
     fun encrypt(bytes: ByteArray, key: SecretKey, aad: String): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")

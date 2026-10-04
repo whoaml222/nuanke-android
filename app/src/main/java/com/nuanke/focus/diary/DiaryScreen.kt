@@ -1,14 +1,14 @@
 package com.nuanke.focus.diary
 
 import android.app.DatePickerDialog
+import android.app.TimePickerDialog
+import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -24,14 +24,17 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.nuanke.focus.data.AppStore
 import com.nuanke.focus.data.DayStats
 import java.time.LocalDate
+import java.time.LocalTime
 import java.time.YearMonth
-import kotlinx.coroutines.Dispatchers
+import java.time.format.DateTimeFormatter
+import java.util.Locale
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 
@@ -45,7 +48,10 @@ internal fun DiaryRoot(activity: DiaryActivity, repository: DiaryRepository, sto
             navigationIcon = { IconButton(onClick = {
                 if (unlocked && activity.editorId != null) activity.editorId = null else activity.leave("TODAY")
             }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") } },
-            actions = { if (unlocked) IconButton(onClick = activity::lock) { Icon(Icons.Rounded.Lock, "锁定随记") } },
+            actions = {
+                if (unlocked && activity.editorId != null) TextButton(onClick = { activity.editorId = null }) { Text("完成") }
+                if (unlocked) IconButton(onClick = activity::lock) { Icon(Icons.Rounded.Lock, "锁定随记") }
+            },
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
         ) },
         bottomBar = { if (activity.editorId == null || !unlocked) DiaryNavigation(activity) },
@@ -137,9 +143,11 @@ private fun DiaryUnlocked(activity: DiaryActivity, repository: DiaryRepository, 
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (current != null) {
-            DiaryEditor(current, today, repository, saveStatus, busy,
-                onPhotos = { activity.choosePhotos(current.id) },
-                onTrash = { repository.edit(current.id) { it.copy(deletedAt = System.currentTimeMillis()) }; activity.editorId = null })
+            key(current.id) {
+                DiaryEditor(current, today, repository, saveStatus, busy,
+                    onPhotos = { activity.choosePhotos(current.id) },
+                    onTrash = { repository.edit(current.id) { it.copy(deletedAt = System.currentTimeMillis()) }; activity.editorId = null })
+            }
         } else {
             DiaryList(entries, trash, onTrash = { trash = !trash }, onTools = { tools = true },
                 onCreate = { runCatching { activity.editorId = repository.create() }.onFailure { message = "暂时无法新建，请检查空间或先备份。" } },
@@ -195,97 +203,169 @@ private fun DiaryList(entries: List<DiaryEntry>, trash: Boolean, onTrash: () -> 
     val context = LocalContext.current
     val visible = entries.filter { (it.deletedAt != null) == trash && it.matches(query) &&
         (query.isNotBlank() || (day?.toString()?.let { chosen -> it.date == chosen } ?: it.date.startsWith(month.toString()))) }
-        .sortedWith(compareByDescending<DiaryEntry> { it.date }.thenByDescending { it.createdAt })
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)) {
-        item {
-            Text(if (trash) "暂时收起的片段" else "把这一刻，留给自己", style = MaterialTheme.typography.headlineSmall)
-            Spacer(Modifier.height(6.dp))
-            Text(if (trash) "删除 30 天后，下次打开随记时自动清理。" else "不必写得很好，一句话也值得留下。",
-                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (!trash) FilledTonalButton(onClick = onCreate, modifier = Modifier.weight(1f)) { Icon(Icons.Rounded.Add, null); Text("写一篇") }
-                OutlinedButton(onClick = onTrash, modifier = Modifier.weight(1f)) { Text(if (trash) "返回随记" else "回收站") }
-                IconButton(onClick = onTools) { Icon(Icons.Rounded.MoreHoriz, "备份与隐私") }
+        .sortedWith(DiaryEntry.NEWEST_FIRST)
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 100.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+                Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)) {
+                    Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(if (trash) Icons.Rounded.Inventory2 else Icons.Rounded.AutoStories, null, tint = MaterialTheme.colorScheme.secondary)
+                        Text(if (trash) "暂时收起的片段" else "把这一刻，留给自己", style = MaterialTheme.typography.titleLarge)
+                        Text(if (trash) "删除 30 天后，下次打开随记时自动清理。" else "不必写得很好，一句话也值得留下。",
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
             }
-        }
-        item { OutlinedTextField(query, { query = it.take(100) }, Modifier.fillMaxWidth(), singleLine = true,
-            placeholder = { Text("搜索文字、心情或标签") }, leadingIcon = { Icon(Icons.Rounded.Search, null) }) }
-        item {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                IconButton(onClick = { month = month.minusMonths(1); day = null }) { Icon(Icons.Rounded.ChevronLeft, "上个月") }
-                TextButton(onClick = {
-                    val selected = day ?: month.atDay(1)
-                    DatePickerDialog(context, { _, year, m, d -> day = LocalDate.of(year, m + 1, d); month = YearMonth.from(day) },
-                        selected.year, selected.monthValue - 1, selected.dayOfMonth).show()
-                }) { Text(if (query.isNotBlank()) "搜索全部日期" else day?.toString() ?: "${month.year} 年 ${month.monthValue} 月") }
-                IconButton(onClick = { month = month.plusMonths(1); day = null }) { Icon(Icons.Rounded.ChevronRight, "下个月") }
+            item {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (trash) "回收站" else "我的随记", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    TextButton(onClick = onTrash) { Text(if (trash) "返回随记" else "回收站") }
+                    IconButton(onClick = onTools) { Icon(Icons.Rounded.MoreHoriz, "备份与隐私") }
+                }
             }
-            if (day != null) TextButton(onClick = { day = null }) { Text("显示整月") }
-        }
-        if (visible.isEmpty()) item {
-            Card(Modifier.fillMaxWidth()) { Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Icon(if (trash) Icons.Rounded.Inventory2 else Icons.Rounded.AutoStories, null, tint = MaterialTheme.colorScheme.secondary)
-                Text(if (query.isNotBlank()) "没有找到这段文字" else if (trash) "这里暂时没有日记" else "这一页，还等着你的故事")
-                Text("可以切换月份，或写下此刻的感受。", style = MaterialTheme.typography.bodySmall)
-            } }
-        }
-        items(visible, key = { it.id }) { entry ->
-            Card(onClick = { onOpen(entry) }, modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
-                Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(entry.date + if (entry.mood.isNotBlank()) " · ${entry.mood}" else "", color = MaterialTheme.colorScheme.secondary,
-                        style = MaterialTheme.typography.labelLarge)
-                    Text(entry.title.ifBlank { if (entry.isEmpty) "待续的一页" else "无题，也很好" }, style = MaterialTheme.typography.titleMedium)
-                    if (entry.body.isNotBlank()) Text(entry.body, maxLines = 2, overflow = TextOverflow.Ellipsis, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    if (entry.photos.isNotEmpty()) Text("${entry.photos.size} 张照片", style = MaterialTheme.typography.labelMedium)
-                    if (entry.tags.isNotBlank()) Text(entry.tags, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
-                    if (trash) Row {
-                        TextButton(onClick = { onRestore(entry) }) { Text("恢复") }
-                        TextButton(onClick = { onDelete(entry) }) { Text("永久删除") }
+            item {
+                OutlinedTextField(query, { query = it.take(100) }, Modifier.fillMaxWidth(), singleLine = true,
+                    shape = RoundedCornerShape(20.dp), placeholder = { Text("搜索文字、心情或标签") },
+                    leadingIcon = { Icon(Icons.Rounded.Search, null) },
+                    trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, "清空搜索") } })
+            }
+            item {
+                if (query.isBlank()) {
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        IconButton(onClick = { month = month.minusMonths(1); day = null }) { Icon(Icons.Rounded.ChevronLeft, "上个月") }
+                        TextButton(onClick = {
+                            val selected = day ?: month.atDay(1)
+                            DatePickerDialog(context, { _, year, m, d ->
+                                val chosen = LocalDate.of(year, m + 1, d)
+                                day = chosen; month = YearMonth.from(chosen)
+                            }, selected.year, selected.monthValue - 1, selected.dayOfMonth).apply {
+                                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE); show()
+                            }
+                        }) { Text(day?.toString() ?: "${month.year} 年 ${month.monthValue} 月") }
+                        IconButton(onClick = { month = month.plusMonths(1); day = null }) { Icon(Icons.Rounded.ChevronRight, "下个月") }
+                    }
+                    if (day != null) TextButton(onClick = { day = null }) { Text("显示整月") }
+                }
+                Text(if (query.isNotBlank()) "全部日期 · 找到 ${visible.size} 篇" else "${visible.size} 篇片段 · 按记录时间排列",
+                    style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (visible.isEmpty()) item {
+                Card(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(if (query.isNotBlank()) "没有找到这段文字" else if (trash) "这里暂时没有日记" else "这一页，还等着你的故事")
+                        Text(if (query.isNotBlank()) "换个关键词试试，或清空搜索。" else if (trash) "收起的随记会在这里保留 30 天。" else "轻点右下角「写一篇」，记下此刻。",
+                            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+            visible.groupBy { it.date }.forEach { (date, dayEntries) ->
+                item(key = "date:$date") {
+                    Text(LocalDate.parse(date).format(DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日 · EEEE", Locale.SIMPLIFIED_CHINESE)),
+                        Modifier.padding(top = 10.dp, bottom = 2.dp), style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                items(dayEntries, key = { it.id }) { entry ->
+                    Card(onClick = { onOpen(entry) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(22.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)) {
+                        Column(Modifier.padding(20.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Surface(shape = RoundedCornerShape(10.dp), color = MaterialTheme.colorScheme.secondaryContainer) {
+                                    Text(entry.recordedTime, Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer)
+                                }
+                                if (entry.mood.isNotBlank()) Text(entry.mood, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
+                                    color = MaterialTheme.colorScheme.secondary)
+                            }
+                            Text(entry.title.ifBlank { if (entry.isEmpty) "待续的一页" else "无题，也很好" },
+                                style = MaterialTheme.typography.titleMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            if (entry.body.isNotBlank()) Text(entry.body, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (entry.photos.isNotEmpty() || entry.tags.isNotBlank()) Text(
+                                listOfNotNull(if (entry.photos.isNotEmpty()) "${entry.photos.size} 张照片" else null,
+                                    entry.tags.takeIf { it.isNotBlank() }).joinToString("  ·  "),
+                                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary,
+                                maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            if (trash) Row {
+                                TextButton(onClick = { onRestore(entry) }) { Text("恢复") }
+                                TextButton(onClick = { onDelete(entry) }) { Text("永久删除") }
+                            }
+                        }
                     }
                 }
             }
         }
+        if (!trash) ExtendedFloatingActionButton(onClick = onCreate, modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp),
+            icon = { Icon(Icons.Rounded.EditNote, null) }, text = { Text("写一篇") },
+            containerColor = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer)
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun DiaryEditor(entry: DiaryEntry, today: DayStats, repository: DiaryRepository, saveStatus: String, busy: Boolean,
     onPhotos: () -> Unit, onTrash: () -> Unit) {
-    val context = LocalContext.current
     val readOnly = entry.deletedAt != null || busy
     var options by remember { mutableStateOf(false) }
     var prompt by remember { mutableStateOf<String?>(null) }
     var expandedPhoto by remember { mutableStateOf<String?>(null) }
     var confirmTrash by remember { mutableStateOf(false) }
+    var momentPicker by remember { mutableStateOf<String?>(null) }
     fun edit(transform: (DiaryEntry) -> DiaryEntry) { repository.edit(entry.id, transform) }
     LazyColumn(Modifier.fillMaxSize().imePadding(), contentPadding = PaddingValues(horizontal = 22.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)) {
         item {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                TextButton(enabled = !readOnly, onClick = {
-                    val date = LocalDate.parse(entry.date)
-                    DatePickerDialog(context, { _, y, m, d -> edit { it.copy(date = LocalDate.of(y, m + 1, d).toString()) } },
-                        date.year, date.monthValue - 1, date.dayOfMonth).show()
-                }) { Text(entry.date) }
-                Text(saveStatus, modifier = Modifier.weight(1f).clickable { repository.retrySave() }, style = MaterialTheme.typography.labelSmall,
-                    color = if (saveStatus.startsWith("保存失败")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.secondary)
+            Surface(shape = RoundedCornerShape(22.dp), color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f)) {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("记录时间", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        AssistChip(enabled = !readOnly, onClick = { momentPicker = "date" }, label = { Text(entry.date) },
+                            leadingIcon = { Icon(Icons.Rounded.CalendarToday, null, Modifier.size(18.dp)) })
+                        AssistChip(enabled = !readOnly, onClick = { momentPicker = "time" },
+                            label = { Text(entry.recordedTime, fontWeight = FontWeight.SemiBold) },
+                            leadingIcon = { Icon(Icons.Rounded.Schedule, null, Modifier.size(18.dp)) })
+                    }
+                    Text("轻点可修改 · 24 小时制，编辑正文不会改变时间", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+            }
+        }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(if (saveStatus.startsWith("已保存")) Icons.Rounded.CheckCircle else Icons.Rounded.Info, null,
+                    Modifier.size(16.dp), tint = MaterialTheme.colorScheme.secondary)
+                Text(saveStatus, style = MaterialTheme.typography.labelSmall,
+                    color = if (saveStatus.startsWith("保存失败")) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
         if (entry.deletedAt != null) item { Text("这篇在回收站中。返回列表恢复后，可以继续编辑。") }
-        item { OutlinedTextField(entry.title, { value -> edit { it.copy(title = value.take(120)) } }, Modifier.fillMaxWidth(),
-            placeholder = { Text("标题可不填") }, enabled = !readOnly, singleLine = true) }
-        item { OutlinedTextField(entry.body, { value -> edit { it.copy(body = value.take(100_000)) } },
-            Modifier.fillMaxWidth().heightIn(min = 240.dp), maxLines = 16, enabled = !readOnly,
-            placeholder = { Text("今天，有什么想留给自己？\n\n开心、疲惫，或只是平淡的一天，都可以写在这里。") }) }
         item {
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.surface) {
+                Column(Modifier.padding(6.dp)) {
+                    val fieldColors = TextFieldDefaults.colors(
+                        focusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
+                        unfocusedContainerColor = androidx.compose.ui.graphics.Color.Transparent,
+                        disabledContainerColor = androidx.compose.ui.graphics.Color.Transparent,
+                        focusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                        unfocusedIndicatorColor = androidx.compose.ui.graphics.Color.Transparent,
+                        disabledIndicatorColor = androidx.compose.ui.graphics.Color.Transparent)
+                    TextField(entry.title, { value -> edit { it.copy(title = value.take(120)) } }, Modifier.fillMaxWidth(),
+                        placeholder = { Text("给这一页起个名字（选填）", style = MaterialTheme.typography.titleMedium) },
+                        textStyle = MaterialTheme.typography.titleLarge, readOnly = readOnly, singleLine = true, colors = fieldColors)
+                    HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    TextField(entry.body, { value -> edit { it.copy(body = value.take(100_000)) } },
+                        Modifier.fillMaxWidth().heightIn(min = 230.dp), maxLines = 16, readOnly = readOnly, colors = fieldColors,
+                        placeholder = { Text("今天，有什么想留给自己？\n\n开心、疲惫，或只是平淡的一天，都可以写在这里。") })
+                }
+            }
+        }
+        item {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AssistChip(onClick = onPhotos, enabled = !readOnly && entry.photos.size < DiaryEntry.MAX_PHOTOS,
                     label = { Text("照片 ${entry.photos.size}/6") }, leadingIcon = { Icon(Icons.Rounded.AddPhotoAlternate, null, Modifier.size(18.dp)) })
-                AssistChip(onClick = { options = !options }, enabled = !readOnly, label = { Text("心情与标签") })
+                AssistChip(onClick = { options = !options }, enabled = !readOnly,
+                    label = { Text(if (options) "收起心情与标签" else "心情与标签") })
                 AssistChip(onClick = { prompt = listOf("今天有什么小事让你开心？", "有什么想对现在的自己说？", "今天最想记住的是哪一个瞬间？").random() },
                     enabled = !readOnly, label = { Text("一点灵感") })
             }
@@ -293,7 +373,7 @@ private fun DiaryEditor(entry: DiaryEntry, today: DayStats, repository: DiaryRep
         if (prompt != null) item { Text(prompt!!, color = MaterialTheme.colorScheme.secondary) }
         if (options) item {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("开心", "平静", "疲惫", "低落", "期待").forEach { mood ->
                         FilterChip(selected = entry.mood == mood, onClick = { edit { it.copy(mood = if (it.mood == mood) "" else mood) } },
                             enabled = !readOnly, label = { Text(mood) })
@@ -319,6 +399,10 @@ private fun DiaryEditor(entry: DiaryEntry, today: DayStats, repository: DiaryRep
             }
         }
     }
+    momentPicker?.let { kind ->
+        DiaryMomentPicker(entry, kind == "time", onDismiss = { momentPicker = null },
+            onDate = { date -> edit { it.copy(date = date) } }, onTime = { time -> edit { it.copy(time = time) } })
+    }
     if (confirmTrash) AlertDialog(onDismissRequest = { confirmTrash = false }, title = { Text("暂时收起这一篇？") },
         text = { Text("移入回收站后，30 天内可以恢复。") },
         confirmButton = { TextButton(onClick = { confirmTrash = false; onTrash() }) { Text("移入回收站") } },
@@ -326,6 +410,36 @@ private fun DiaryEditor(entry: DiaryEntry, today: DayStats, repository: DiaryRep
     if (expandedPhoto != null) AlertDialog(onDismissRequest = { expandedPhoto = null },
         text = { DiaryPhoto(repository, expandedPhoto!!, Modifier.fillMaxWidth().height(420.dp), ContentScale.Fit) },
         confirmButton = { TextButton(onClick = { expandedPhoto = null }) { Text("关闭") } })
+}
+
+/** Dispose native dialogs on lock/navigation so a stale callback cannot edit a hidden diary. */
+@Composable
+private fun DiaryMomentPicker(entry: DiaryEntry, time: Boolean, onDismiss: () -> Unit,
+    onDate: (String) -> Unit, onTime: (String) -> Unit) {
+    val context = LocalContext.current
+    DisposableEffect(entry.id, time, context) {
+        val dialog = if (time) {
+            diaryTimePicker(context, entry.recordedTime, onTime)
+        } else {
+            val date = LocalDate.parse(entry.date)
+            DatePickerDialog(context, { _, year, month, day -> onDate(LocalDate.of(year, month + 1, day).toString()) },
+                date.year, date.monthValue - 1, date.dayOfMonth)
+        }
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.setOnDismissListener { onDismiss() }
+        dialog.show()
+        onDispose { dialog.setOnDismissListener(null); dialog.dismiss() }
+    }
+}
+
+internal fun diaryTimePicker(context: android.content.Context, value: String, onTime: (String) -> Unit): TimePickerDialog {
+    val current = LocalTime.parse(value)
+    return TimePickerDialog(context, { _, hour, minute ->
+        onTime(LocalTime.of(hour, minute).format(DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)))
+    }, current.hour, current.minute, true).apply {
+        setTitle("记录时间 · 24 小时制")
+        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
 }
 
 @Composable

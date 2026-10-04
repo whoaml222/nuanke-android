@@ -76,7 +76,7 @@ class DiaryRuntimeTest {
         val db = database()
         val removedPhoto = java.util.UUID.randomUUID().toString()
         val keepPhoto = java.util.UUID.randomUUID().toString()
-        val keep = DiaryEntry(body = "keep", photos = listOf(keepPhoto))
+        val keep = DiaryEntry.create().copy(body = "keep", photos = listOf(keepPhoto))
         db.putPhoto(removedPhoto, byteArrayOf(1)); db.putPhoto(keepPhoto, byteArrayOf(2))
         db.write(DiaryEntry(photos = listOf(removedPhoto), deletedAt = System.currentTimeMillis() - DiaryEntry.TRASH_RETENTION))
         db.write(keep)
@@ -146,6 +146,78 @@ class DiaryRuntimeTest {
         } finally { wrong.close() }
     }
 
+    @Test fun `legacy time migrates durably once without changing date text or audit timestamps`() = runBlocking {
+        val db = database()
+        val old = DiaryEntry(date = "2026-09-01", body = "keep original", createdAt = 1_790_735_000_000, updatedAt = 1_790_745_000_000)
+        db.write(old) // A null time marks an older diary, regardless of JSON field presence.
+        val repo = DiaryRepository(app, db)
+        repo.load()
+        val migrated = db.entries().single()
+        assertEquals(old.withRecordedTime(), migrated)
+        assertNotNull(migrated.time)
+        val reopened = DiaryRepository(app, db)
+        reopened.load()
+        assertEquals(migrated, reopened.entries.value.single())
+    }
+
+    @Test fun `failed migration does not expose partially migrated entries and can retry`() = runBlocking {
+        val db = database()
+        val old = DiaryEntry(date = "2026-09-01", body = "untouched")
+        db.write(old)
+        db.writableDatabase.execSQL("CREATE TRIGGER reject_migration BEFORE INSERT ON entries BEGIN SELECT RAISE(ABORT, 'test failure'); END")
+        val repo = DiaryRepository(app, db)
+        try { repo.load(); fail("expected migration failure") } catch (_: android.database.SQLException) { }
+        assertTrue(repo.entries.value.isEmpty())
+        assertEquals(old, db.entries().single())
+        db.writableDatabase.execSQL("DROP TRIGGER reject_migration")
+        repo.load()
+        assertEquals(old.withRecordedTime(), repo.entries.value.single())
+    }
+
+    @Test fun `database always serializes date time and creation even when equal to defaults`() {
+        val secret = KeyGenerator.getInstance("AES").apply { init(256) }.generateKey()
+        val db = DiaryDatabase(app, secret)
+        try {
+            val entry = DiaryEntry.create()
+            db.write(entry)
+            db.readableDatabase.rawQuery("SELECT payload FROM entries WHERE id=?", arrayOf(entry.id)).use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                val plain = DiaryCrypto.decrypt(cursor.getBlob(0), secret, "entry:${entry.id}").toString(Charsets.UTF_8)
+                val fields = kotlinx.serialization.json.Json.parseToJsonElement(plain) as kotlinx.serialization.json.JsonObject
+                assertEquals(kotlinx.serialization.json.JsonPrimitive(entry.date), fields["date"])
+                assertEquals(kotlinx.serialization.json.JsonPrimitive(entry.time), fields["time"])
+                assertEquals(kotlinx.serialization.json.JsonPrimitive(entry.createdAt), fields["createdAt"])
+            }
+        } finally { db.close() }
+    }
+
+    @Test fun `manual recorded time persists across edits trash reload and backup restore`() = runBlocking {
+        val db = database()
+        val repo = DiaryRepository(app, db)
+        repo.load()
+        val id = repo.create()
+        val createdAt = repo.entries.value.single().createdAt
+        assertNotNull(repo.entries.value.single().time)
+        repo.edit(id) { it.copy(date = "2026-08-15", time = "10:23") }
+        repeat(10) { value -> repo.edit(id) { it.copy(body = "later edit $value") } }
+        repo.edit(id) { it.copy(deletedAt = System.currentTimeMillis()) }
+        repo.load()
+        repo.edit(id) { it.copy(deletedAt = null) }
+        repo.load()
+        val saved = db.entries().single()
+        assertEquals("10:23", saved.time)
+        assertEquals("2026-08-15", saved.date)
+        assertEquals(createdAt, saved.createdAt)
+        val backed = saved.copy(id = java.util.UUID.randomUUID().toString(), time = "22:23")
+        val bytes = DiaryCrypto.backup(DiaryArchive(entries = listOf(backed)), "backup-password".toCharArray()) { error("no photo") }
+        val file = java.io.File(app.cacheDir, "recorded-time.nkdiary").apply { writeBytes(bytes) }
+        assertEquals(1, repo.restore(android.net.Uri.fromFile(file), "backup-password".toCharArray()))
+        assertEquals(backed, db.entries().first { it.id == backed.id })
+        val reopened = DiaryRepository(app, db)
+        reopened.load()
+        assertEquals("10:23", reopened.entries.value.first { it.id == id }.time)
+    }
+
     @Test fun `diary starts locked blocks screenshots and saves no content or unlock flag`() {
         val controller = Robolectric.buildActivity(DiaryActivity::class.java).setup()
         val activity = controller.get()
@@ -155,6 +227,30 @@ class DiaryRuntimeTest {
         controller.saveInstanceState(state)
         assertNull(state.get("unlocked"))
         assertNull(state.get("body"))
+        controller.pause().stop().destroy()
+    }
+
+    @Test fun `native time picker is secure uses 24 hours and saves only on confirmation`() {
+        val controller = Robolectric.buildActivity(DiaryActivity::class.java).setup()
+        val activity = controller.get()
+        var chosen: String? = null
+        val picker = diaryTimePicker(activity, "10:23") { chosen = it }
+        picker.show()
+        val viewId = activity.resources.getIdentifier("timePicker", "id", "android")
+        val widget = requireNotNull(picker.findViewById<android.widget.TimePicker>(viewId))
+        assertTrue(widget.is24HourView)
+        assertEquals(10, widget.hour)
+        assertEquals(23, widget.minute)
+        assertTrue(picker.window!!.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+        picker.updateTime(22, 23)
+        picker.getButton(android.content.DialogInterface.BUTTON_NEGATIVE).performClick()
+        assertNull(chosen)
+        val confirmed = diaryTimePicker(activity, "22:23") { chosen = it }
+        confirmed.show()
+        confirmed.updateTime(0, 5)
+        confirmed.getButton(android.content.DialogInterface.BUTTON_POSITIVE).performClick()
+        assertEquals("00:05", chosen)
+        picker.dismiss(); confirmed.dismiss()
         controller.pause().stop().destroy()
     }
 

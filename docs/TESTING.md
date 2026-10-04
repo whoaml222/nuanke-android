@@ -4,7 +4,7 @@
 
 Run `./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease` with JDK 17.
 
-The suite contains the original 40 guard/focus cases (22 pure JVM and 18 Robolectric framework cases), plus 26 diary cases (8 pure JVM cases and 9 framework scenarios on each of API 28 and API 34):
+The suite contains the original 40 guard/focus cases (22 pure JVM and 18 Robolectric framework cases), plus 44 diary cases (16 pure JVM cases and 14 framework scenarios on each of API 28 and API 34):
 
 - system authorization matching, including shortened component names;
 - accessibility connect, unbind, reconnect, and pending-write teardown;
@@ -20,6 +20,10 @@ The suite contains the original 40 guard/focus cases (22 pure JVM and 18 Robolec
 - lost-key fail-closed behavior, backup merge preserving local edits and duplicate import idempotence;
 - diary locked startup, secure-device requirement, FLAG_SECURE, no explicit saved-state content/unlock flag and relocking on stop.
 - multi-activity visibility handoff: returning to the diary must stop timing the previously used restricted app, just like returning to Today.
+- diary date/time from a single instant at midnight, strict 24-hour HH:mm validation, legacy JSON fallback to createdAt, stable time-zone interpretation and selected-time sorting;
+- durable legacy time migration with failure rollback/retry; explicit recorded time retained through rapid edits, trash, reload and encrypted backup/restore.
+- native time picker 24-hour mode, initial value, cancel versus confirm, zero padding and secure-window flag on API 28/34.
+- omitted legacy default dates recover from creation; encrypted database payloads always include date, time and creation timestamp, even when equal to defaults.
 
 These are framework-backed JVM checks, not physical phone or emulator tests. They do not prove vivo Android 16 background survival or notification delivery under all system settings. The APK targets API 36, but the local framework harness uses API 28/34.
 
@@ -37,5 +41,7 @@ These are framework-backed JVM checks, not physical phone or emulator tests. The
 10. Select 1–6 photos including HEIC/large/corrupt/inaccessible images, remove one and return from the picker (re-authenticate if backgrounded). Check no duplicate imports, correct orientation/readability and absent EXIF metadata; originals must remain unchanged. The framework suite tests encryption/storage, not the physical picker/decoder or visual layout.
 11. Test month/day filters, cross-month backdating, all-date search, trash/restore and confirmed permanent deletion. Check 30-day expiration on reopening, small screens, large fonts, keyboard insets and photo previews.
 12. Export locally and restore with wrong/correct passwords and truncated/tampered files, then re-import to check no duplicates/overwrites. Verify photos/text/trash on a separate test install. Simulate insufficient space and the 64 MiB limit; a failed/partial file must not import. Never uninstall the user's real copy for this test.
+13. Upgrade with existing diaries: selected dates/text/photos must remain; missing times should match original creation time. Create an entry, note its date/time, wait and edit text/photos: the time must stay fixed. Change time to 10:23/22:23/00:00 and date independently, cancel a picker, then reload/restore from backup and check persistence and sorting. Check the native picker uses 24-hour time and closes on lock/background.
+14. Check the grouped list, bottom-right write button, separate editor time/save state and wrapping action chips at 320/360 dp widths, landscape and large fonts, with the keyboard open. These visual checks require a device; framework logic tests are not visual acceptance.
 
 Do not reset the phone, grant device-admin privileges or disable system-wide security to run these checks. Users can always disable the guard in system settings.
