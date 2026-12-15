@@ -100,10 +100,13 @@ class DiaryRuntimeTest {
         db.writableDatabase.execSQL("CREATE TRIGGER reject_write BEFORE INSERT ON entries BEGIN SELECT RAISE(ABORT, 'test failure'); END")
         repo.edit(id) { it.copy(body = "first unsaved draft") }
         try { repo.load(); fail("expected injected failure") } catch (_: android.database.SQLException) { }
+        assertFalse(repo.saveNow())
+        assertTrue(repo.status.value.startsWith("保存失败"))
         assertEquals("first unsaved draft", repo.entries.value.single().body)
         repo.edit(id) { it.copy(body = "latest unsaved draft") }
         db.writableDatabase.execSQL("DROP TRIGGER reject_write")
-        repo.load()
+        assertTrue(repo.saveNow())
+        assertEquals("已保存到本机", repo.status.value)
         assertEquals("latest unsaved draft", db.entries().single().body)
     }
 

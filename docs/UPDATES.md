@@ -9,6 +9,8 @@
 5. The app verifies the exact SHA-256 digest, matching package identity and release version, a higher version code, and the same non-empty signing certificate set as the installed app.
 6. Android's package installer is opened; installation requires visible user confirmation.
 
+The updater selects the uploaded pair `nuanke-vX.Y.Z.apk` and `nuanke-vX.Y.Z.apk.sha256` from the matching tag and repository. It rejects ambiguous files and checks the filename in the checksum when present. The metadata request has a 20-second deadline. Errors offer an explicit retry or a link to the repository release page. Only a new download performs housekeeping on old app-generated APKs.
+
 If any integrity check fails, the file is deleted and installation is not offered. A release must never replace assets after publishing; use immutable GitHub Releases when available.
 
 Every HTTP redirect is checked before its request is sent. Only HTTPS on the approved GitHub release/API/asset hosts is accepted. Remote version text is never used as a local path. Downloads have time/size limits and are removed if verification fails or cancellation is observed.

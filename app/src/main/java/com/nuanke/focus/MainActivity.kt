@@ -24,7 +24,16 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material3.LinearProgressIndicator
+import com.nuanke.focus.domain.ReviewWeek
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CancellationException
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -46,18 +55,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.BarChart
 import androidx.compose.material.icons.rounded.CheckCircle
-import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Delete
+import com.nuanke.focus.ui.WarmIcons
 import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Security
-import androidx.compose.material.icons.rounded.Spa
-import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -111,9 +116,7 @@ import com.nuanke.focus.monitor.safetyPackages
 import com.nuanke.focus.diagnostics.ServiceDiagnostics
 import com.nuanke.focus.diagnostics.GuardHealth
 import com.nuanke.focus.ui.theme.NuankeTheme
-import com.nuanke.focus.ui.theme.Sage
-import com.nuanke.focus.ui.theme.SunGold
-import com.nuanke.focus.ui.theme.Terracotta
+import com.nuanke.focus.update.ReleaseMetadata
 import com.nuanke.focus.update.DownloadResult
 import com.nuanke.focus.update.ManualUpdater
 import com.nuanke.focus.update.ReleaseInfo
@@ -229,6 +232,7 @@ private fun NuankeApp(store: AppStore, activity: ComponentActivity) {
     val today by store.todayStats.collectAsStateWithLifecycle(initialValue = DayStats(""))
     val history by store.statsArchive.collectAsStateWithLifecycle(initialValue = com.nuanke.focus.data.StatsArchive())
     val focus by store.focusState.collectAsStateWithLifecycle(initialValue = FocusState())
+    val draft = remember { FocusDraft() }
     var selectedTab by remember { mutableStateOf(MainTab.TODAY) }
     val diaryLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         val destination = result.data?.getStringExtra("destination")
@@ -242,17 +246,14 @@ private fun NuankeApp(store: AppStore, activity: ComponentActivity) {
         StartupCrashGuard.markStartupComplete(activity)
     }
 
-    LaunchedEffect(activity, focus.running) {
+    LaunchedEffect(activity, focus.running, guardHealth.connected) {
         activity.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             if (focus.running && !FocusTimerService.active) {
                 launchSafely(context, "恢复专注") {
                     ContextCompat.startForegroundService(context, Intent(context, FocusTimerService::class.java))
                 }
             }
-            while (true) {
-                accessibilityEnabled = isGuardEnabled(context)
-                delay(1_000)
-            }
+            accessibilityEnabled = isGuardEnabled(context)
         }
     }
 
@@ -267,16 +268,16 @@ private fun NuankeApp(store: AppStore, activity: ComponentActivity) {
         bottomBar = {
             NavigationBar(containerColor = MaterialTheme.colorScheme.surface.copy(alpha = 0.98f)) {
                 TabItem(MainTab.TODAY, selectedTab, "今天", Icons.Rounded.Home) { selectedTab = it }
-                TabItem(MainTab.RULES, selectedTab, "限制", Icons.Rounded.Security) { selectedTab = it }
-                TabItem(MainTab.DIARY, selectedTab, "随记", Icons.Rounded.EditNote) { openDiary() }
-                TabItem(MainTab.STATS, selectedTab, "回顾", Icons.Rounded.BarChart) { selectedTab = it }
+                TabItem(MainTab.RULES, selectedTab, "限制", WarmIcons.Shield) { selectedTab = it }
+                TabItem(MainTab.DIARY, selectedTab, "随记", WarmIcons.Diary) { openDiary() }
+                TabItem(MainTab.STATS, selectedTab, "回顾", WarmIcons.Chart) { selectedTab = it }
             }
         },
     ) { padding ->
         when (selectedTab) {
-            MainTab.TODAY -> TodayScreen(padding, rules, today, focus, accessibilityEnabled && guardHealth.ready, openDiary)
+            MainTab.TODAY -> TodayScreen(padding, rules, today, focus, accessibilityEnabled && guardHealth.ready, draft, openDiary)
             MainTab.DIARY -> Unit
-            MainTab.RULES -> RulesScreen(padding, store, rules)
+            MainTab.RULES -> RulesScreen(padding, store, rules, today)
             MainTab.STATS -> StatsScreen(padding, rules, today, history.days)
             MainTab.SETTINGS -> SettingsScreen(padding, accessibilityEnabled, guardHealth)
         }
@@ -300,6 +301,14 @@ private fun RowScope.TabItem(
     )
 }
 
+// Keep the draft across tabs, never write the private task to saved-instance state.
+private class FocusDraft {
+    val task = mutableStateOf("")
+    val focus = mutableIntStateOf(25)
+    val rest = mutableIntStateOf(5)
+    val rounds = mutableIntStateOf(4)
+}
+
 @Composable
 private fun TodayScreen(
     padding: PaddingValues,
@@ -307,13 +316,14 @@ private fun TodayScreen(
     today: DayStats,
     focus: FocusState,
     accessibilityEnabled: Boolean,
+    draft: FocusDraft,
     openDiary: () -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    var task by remember { mutableStateOf("") }
-    var focusMinutes by remember { mutableIntStateOf(25) }
-    var breakMinutes by remember { mutableIntStateOf(5) }
-    var rounds by remember { mutableIntStateOf(4) }
+    var task by draft.task
+    var focusMinutes by draft.focus
+    var breakMinutes by draft.rest
+    var rounds by draft.rounds
     var customValueKind by remember { mutableStateOf<FocusValueKind?>(null) }
     var pendingStart by remember { mutableStateOf<Intent?>(null) }
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -332,7 +342,7 @@ private fun TodayScreen(
         }
         item {
             OutlinedButton(onClick = openDiary, modifier = Modifier.fillMaxWidth()) {
-                Icon(Icons.Rounded.EditNote, null)
+                Icon(WarmIcons.Diary, null)
                 Spacer(Modifier.size(8.dp))
                 Text("今天，有什么想留给自己？")
             }
@@ -340,9 +350,9 @@ private fun TodayScreen(
         if (!accessibilityEnabled) {
             item {
                 WarmCard(container = MaterialTheme.colorScheme.primaryContainer) {
-                    Text("应用守护尚未就绪", fontWeight = FontWeight.Bold)
-                    Text("限制暂不生效。请到设置页查看真实连接状态；若系统开关自动关闭，可复制本机诊断。")
-                    FilledTonalButton(onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) {
+                    Text("应用守护未连接", fontWeight = FontWeight.Bold)
+                    Text("仍可计时和记录学习。若要拦截分心应用，请开启暖刻应用守护。")
+                    FilledTonalButton(onClick = { launchSafely(context, "打开辅助功能") { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }) {
                         Text("去系统设置开启")
                     }
                 }
@@ -354,17 +364,12 @@ private fun TodayScreen(
                     Box(
                         Modifier.size(50.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape),
                         contentAlignment = Alignment.Center,
-                    ) { Icon(Icons.Rounded.Timer, contentDescription = null, tint = Sage) }
+                    ) { Icon(WarmIcons.Timer, contentDescription = null, tint = MaterialTheme.colorScheme.secondary) }
                     Spacer(Modifier.size(14.dp))
-                    Column {
-                        Text("今日专注", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Column(Modifier.weight(1f)) {
+                        Text("今日专注 · 完成 ${today.focusCompletions} 轮", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(durationLabel(today.focusMillis), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                     }
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        "${today.focusMillis / 60_000} 分钟",
-                        style = MaterialTheme.typography.headlineSmall,
-                        fontWeight = FontWeight.Bold,
-                    )
                 }
             }
         }
@@ -373,7 +378,7 @@ private fun TodayScreen(
                 Text(if (focus.running) "这一轮正在生长" else "开始一个专注周期", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
                 if (focus.running) {
-                    ActiveFocus(focus) {
+                    ActiveFocus(focus, accessibilityEnabled) {
                         launchSafely(context, "结束专注") {
                             context.startService(Intent(context, FocusTimerService::class.java).setAction(FocusTimerService.ACTION_STOP))
                         }
@@ -395,7 +400,6 @@ private fun TodayScreen(
                         Column {
                             FocusSettingRow(
                                 title = "专注",
-                                description = "保持投入",
                                 selected = focusMinutes,
                                 values = listOf(15, 25, 40, 50),
                                 onSelect = { focusMinutes = it },
@@ -404,7 +408,6 @@ private fun TodayScreen(
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
                             FocusSettingRow(
                                 title = "休息",
-                                description = "起身放松",
                                 selected = breakMinutes,
                                 values = listOf(5, 10, 15),
                                 onSelect = { breakMinutes = it },
@@ -413,7 +416,6 @@ private fun TodayScreen(
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
                             FocusSettingRow(
                                 title = "轮数",
-                                description = "循序完成",
                                 selected = rounds,
                                 values = listOf(1, 2, 4, 6),
                                 suffix = "轮",
@@ -423,22 +425,18 @@ private fun TodayScreen(
                         }
                     }
                     Spacer(Modifier.height(6.dp))
+                    val targets = if (accessibilityEnabled) rules.filter(AppRule::enabled).map(AppRule::packageName) else emptyList()
+                    val study = focusMinutes * rounds
+                    val rest = breakMinutes * (rounds - 1)
+                    Text("专注 $study 分钟" + if (rest > 0) " · 休息 $rest 分钟" else " · 单轮无休息",
+                        fontWeight = FontWeight.Medium)
                     Text(
-                        "专注时会拦截当前已启用的 ${rules.count { it.enabled }} 个限制应用；休息时解除专注拦截，原有用时上限仍生效。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        if (targets.isEmpty()) "本次仅计时，不额外拦截应用。"
+                        else "专注时拦截 ${targets.size} 个应用，休息时只保留原有用时限制。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    if (!accessibilityEnabled) {
-                        Text(
-                            "先开启应用守护，才可以开始专注并拦截分心应用。",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Terracotta,
-                        )
-                    }
-                    Spacer(Modifier.height(12.dp))
                     Button(
                         modifier = Modifier.fillMaxWidth(),
-                        enabled = accessibilityEnabled,
                         onClick = {
                             val intent = Intent(context, FocusTimerService::class.java).apply {
                                 action = FocusTimerService.ACTION_START
@@ -448,7 +446,7 @@ private fun TodayScreen(
                                 putExtra(FocusTimerService.EXTRA_ROUNDS, rounds)
                                 putStringArrayListExtra(
                                     FocusTimerService.EXTRA_BLOCKED_PACKAGES,
-                                    ArrayList(rules.filter(AppRule::enabled).map(AppRule::packageName)),
+                                    ArrayList(targets),
                                 )
                             }
                             if (Build.VERSION.SDK_INT >= 33 &&
@@ -461,9 +459,9 @@ private fun TodayScreen(
                             }
                         },
                     ) {
-                        Icon(Icons.Rounded.Spa, contentDescription = null)
+                        Icon(WarmIcons.Sprout, contentDescription = null)
                         Spacer(Modifier.size(8.dp))
-                        Text("开始专注")
+                        Text(if (targets.isEmpty()) "开始计时" else "开始专注")
                     }
                 }
             }
@@ -493,7 +491,7 @@ private fun TodayScreen(
 }
 
 @Composable
-private fun ActiveFocus(state: FocusState, onStop: () -> Unit) {
+private fun ActiveFocus(state: FocusState, guardReady: Boolean, onStop: () -> Unit) {
     var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(state.phaseEndsAtEpochMillis) {
         while (state.running) {
@@ -503,17 +501,22 @@ private fun ActiveFocus(state: FocusState, onStop: () -> Unit) {
     }
     val remaining = (state.phaseEndsAtEpochMillis - now).coerceAtLeast(0)
     val phase = if (state.phase == FocusPhase.BREAK) "休息" else "专注"
-    Text("$phase · 第 ${state.currentRound}/${state.totalRounds} 轮", color = Sage, fontWeight = FontWeight.Bold)
-    Text(formatDuration(remaining), style = MaterialTheme.typography.displayMedium, fontWeight = FontWeight.Bold, color = Terracotta)
+    Text("$phase · 第 ${state.currentRound}/${state.totalRounds} 轮", color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.Bold)
+    Text(formatDuration(remaining), style = MaterialTheme.typography.displayMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+    val duration = (if (state.phase == FocusPhase.BREAK) state.breakMinutes else state.focusMinutes).coerceAtLeast(1) * 60_000L
+    LinearProgressIndicator(progress = { (1f - remaining.toFloat() / duration).coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+    if (!guardReady || state.blockedPackages.isEmpty()) {
+        Text("仅计时 · 未启用专注拦截", style = MaterialTheme.typography.bodySmall)
+    }
     Text(state.taskLabel.ifBlank { "此刻的一件事" }, color = MaterialTheme.colorScheme.onSurfaceVariant)
     Spacer(Modifier.height(10.dp))
     OutlinedButton(onClick = onStop, modifier = Modifier.fillMaxWidth()) { Text("结束本次专注") }
 }
 
 @Composable
+@OptIn(ExperimentalLayoutApi::class)
 private fun FocusSettingRow(
     title: String,
-    description: String,
     selected: Int,
     values: List<Int>,
     suffix: String = "分钟",
@@ -521,44 +524,16 @@ private fun FocusSettingRow(
     onCustom: () -> Unit,
 ) {
     Column(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(9.dp),
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(title, fontWeight = FontWeight.Bold)
-                Text(
-                    description,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Surface(color = MaterialTheme.colorScheme.primaryContainer, shape = CircleShape) {
-                Text(
-                    "$selected$suffix",
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    fontWeight = FontWeight.Bold,
-                    style = MaterialTheme.typography.labelLarge,
-                )
-            }
+            Text(title, Modifier.weight(1f), fontWeight = FontWeight.Bold)
+            TextButton(onClick = onCustom) { Text("$selected$suffix  ·  自定义") }
         }
-        Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(7.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             values.forEach { value ->
-                SettingChip(
-                    label = "$value$suffix",
-                    selected = value == selected,
-                    onClick = { onSelect(value) },
-                )
+                SettingChip(label = "$value", selected = value == selected, onClick = { onSelect(value) })
             }
-            SettingChip(
-                label = "自定义",
-                selected = selected !in values,
-                onClick = onCustom,
-            )
         }
     }
 }
@@ -568,11 +543,11 @@ private fun SettingChip(label: String, selected: Boolean, onClick: () -> Unit) {
     Surface(
         color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
         shape = CircleShape,
-        modifier = Modifier.clickable(onClick = onClick),
+        modifier = Modifier.selectable(selected, role = Role.RadioButton, onClick = onClick),
     ) {
         Text(
             label,
-            modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp),
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
             style = MaterialTheme.typography.labelMedium,
             color = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
@@ -620,8 +595,8 @@ private fun CustomFocusValueDialog(
 }
 
 @Composable
-private fun RulesScreen(padding: PaddingValues, store: AppStore, rules: List<AppRule>) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+private fun RulesScreen(padding: PaddingValues, store: AppStore, rules: List<AppRule>, today: DayStats) {
+    var deleting by remember { mutableStateOf<AppRule?>(null) }
     var chooseApp by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<AppRule?>(null) }
 
@@ -651,25 +626,52 @@ private fun RulesScreen(padding: PaddingValues, store: AppStore, rules: List<App
                     Column(Modifier.weight(1f)) {
                         Text(rule.appLabel, fontWeight = FontWeight.Bold)
                         Text(
-                            "单次 ${rule.sessionLimitMinutes} 分钟 · 每日 ${rule.dailyLimitMinutes} 分钟 · 冷静 ${rule.cooldownMinutes} 分钟",
+                            when {
+                                !rule.enabled -> "已暂停"
+                                rule.sessionLimitMinutes == 0 -> "仅限制每日累计用时"
+                                else -> "连续 ${rule.sessionLimitMinutes} 分钟后休息 ${rule.cooldownMinutes} 分钟"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
                     Switch(checked = rule.enabled, onCheckedChange = { store.enqueue { store.upsertRule(rule.copy(enabled = it)) } })
                 }
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                val used = today.appUsageMillis[rule.packageName] ?: 0L
+                val limit = rule.dailyLimitMinutes * 60_000L
+                if (limit > 0 && rule.enabled) {
+                    LinearProgressIndicator(
+                        progress = { (used.toFloat() / limit).coerceIn(0f, 1f) },
+                        color = MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    val quota = if (limit > 0) " / ${rule.dailyLimitMinutes} 分钟" else ""
+                    Text("今日 ${durationLabel(used)}$quota", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                     IconButton(onClick = { editing = rule }) { Icon(Icons.Rounded.Edit, contentDescription = "编辑") }
-                    IconButton(onClick = { store.enqueue { store.deleteRule(rule.packageName) } }) {
-                        Icon(Icons.Rounded.DeleteOutline, contentDescription = "删除")
+                    IconButton(onClick = { deleting = rule }) {
+                        Icon(Icons.Rounded.Delete, contentDescription = "删除")
                     }
                 }
             }
         }
     }
+    deleting?.let { rule ->
+        AlertDialog(
+            onDismissRequest = { deleting = null },
+            title = { Text("移除${rule.appLabel}的限制？") },
+            text = { Text("冷静期将结束，已记录的使用时间会保留。") },
+            confirmButton = { TextButton(onClick = {
+                store.enqueue { store.deleteRule(rule.packageName) }
+                deleting = null
+            }) { Text("移除") } },
+            dismissButton = { TextButton(onClick = { deleting = null }) { Text("取消") } },
+        )
+    }
     if (chooseApp) {
         AppPickerDialog(
-            apps = remember { loadLaunchableApps(context) }.filterNot { app -> rules.any { it.packageName == app.packageName } },
+            excluded = remember(rules) { rules.mapTo(mutableSetOf(), AppRule::packageName) },
             onDismiss = { chooseApp = false },
             onChoose = {
                 chooseApp = false
@@ -689,10 +691,7 @@ private fun RulesScreen(padding: PaddingValues, store: AppStore, rules: List<App
 @Composable
 private fun StatsScreen(padding: PaddingValues, rules: List<AppRule>, today: DayStats, history: List<DayStats>) {
     val totalUsage = today.appUsageMillis.values.sum()
-    val recentDays = (history + today)
-        .distinctBy(DayStats::date)
-        .sortedByDescending(DayStats::date)
-        .take(7)
+    val recentDays = remember(history, today) { ReviewWeek.days(today, history) }
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(padding),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
@@ -704,15 +703,15 @@ private fun StatsScreen(padding: PaddingValues, rules: List<AppRule>, today: Day
         }
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                MetricCard("专注", "${today.focusMillis / 60_000} 分钟", Sage, Modifier.weight(1f))
-                MetricCard("完成", "${today.focusCompletions} 轮", SunGold, Modifier.weight(1f))
+                MetricCard("专注", durationLabel(today.focusMillis), MaterialTheme.colorScheme.secondary, Modifier.weight(1f))
+                MetricCard("完成", "${today.focusCompletions} 轮", MaterialTheme.colorScheme.primary, Modifier.weight(1f))
             }
         }
         item {
             Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    MetricCard("受限应用", "${totalUsage / 60_000} 分钟", Terracotta, Modifier.weight(1f))
-                    MetricCard("拦下进入", "${today.blockedAttempts} 次", Sage, Modifier.weight(1f))
+                    MetricCard("受限应用", durationLabel(totalUsage), MaterialTheme.colorScheme.primary, Modifier.weight(1f))
+                    MetricCard("拦截提醒", "${today.blockedAttempts} 次", MaterialTheme.colorScheme.secondary, Modifier.weight(1f))
                 }
                 Text(
                     "同一次打开只记录 1 次，离开后再次进入才会重新计数。",
@@ -725,12 +724,22 @@ private fun StatsScreen(padding: PaddingValues, rules: List<AppRule>, today: Day
         item { Text("近 7 天", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold) }
         item {
             WarmCard {
+                val peak = recentDays.maxOf { it.focusMillis }.coerceAtLeast(1L)
+                Text("共专注 ${durationLabel(recentDays.sumOf { it.focusMillis })} · ${recentDays.count { it.focusMillis > 0 }} 天有记录",
+                    color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(4.dp))
                 recentDays.forEachIndexed { index, day ->
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(day.date.takeLast(5), Modifier.weight(1f), color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text("专注 ${day.focusMillis / 60_000} 分钟", color = Sage, fontWeight = FontWeight.Medium)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(if (index == 0) "今天" else day.date.takeLast(5), style = MaterialTheme.typography.labelLarge)
+                        LinearProgressIndicator(
+                            progress = { day.focusMillis.toFloat() / peak },
+                            color = if (index == 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary,
+                            trackColor = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.weight(1f).height(7.dp),
+                        )
+                        Text(durationLabel(day.focusMillis), style = MaterialTheme.typography.bodyMedium)
                     }
-                    if (index != recentDays.lastIndex) HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
                 }
             }
         }
@@ -745,7 +754,7 @@ private fun StatsScreen(padding: PaddingValues, rules: List<AppRule>, today: Day
                     AppInitial(label)
                     Spacer(Modifier.size(12.dp))
                     Text(label, Modifier.weight(1f), fontWeight = FontWeight.Medium)
-                    Text("${millis / 60_000} 分钟", color = Terracotta, fontWeight = FontWeight.Bold)
+                    Text(durationLabel(millis), color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -769,6 +778,17 @@ private fun SettingsScreen(padding: PaddingValues, accessibilityEnabled: Boolean
     val updater = remember { ManualUpdater(context.applicationContext) }
     val scope = rememberCoroutineScope()
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
+    fun checkForUpdates() {
+        if (updateState == UpdateUiState.Checking) return
+        updateState = UpdateUiState.Checking
+        scope.launch {
+            updateState = when (val result = updater.checkLatest()) {
+                UpdateCheckResult.UpToDate -> UpdateUiState.Current
+                is UpdateCheckResult.Available -> UpdateUiState.Available(result.release)
+                is UpdateCheckResult.Error -> UpdateUiState.Error(result.message)
+            }
+        }
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize().padding(padding),
@@ -776,17 +796,17 @@ private fun SettingsScreen(padding: PaddingValues, accessibilityEnabled: Boolean
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
-            Text("设置", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-            Text("每一项权限和联网行为都说清楚。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("权限与隐私", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
+            Text("查看应用守护状态，或手动检查更新。", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         item {
             WarmCard {
                 Text("应用守护", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
-                        if (guardReady) Icons.Rounded.CheckCircle else Icons.Rounded.Security,
+                        if (guardReady) Icons.Rounded.CheckCircle else WarmIcons.Shield,
                         contentDescription = null,
-                        tint = if (guardReady) Sage else Terracotta,
+                        tint = if (guardReady) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
                     )
                     Spacer(Modifier.size(8.dp))
                     Text(when {
@@ -798,10 +818,10 @@ private fun SettingsScreen(padding: PaddingValues, accessibilityEnabled: Boolean
                 }
                 health.issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 OutlinedButton(
-                    onClick = { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+                    onClick = { launchSafely(context, "打开辅助功能") { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } },
                     modifier = Modifier.fillMaxWidth(),
                 ) { Text("打开辅助功能设置") }
-                Text("若开关自动关闭：先重新开启一次；若仍失败，请复制下方诊断。vivo 的自启动、后台高耗电管理也可能影响运行，请在系统应用设置中检查。无需恢复出厂设置。", style = MaterialTheme.typography.bodySmall)
+                Text("若开关自动关闭，可重新开启一次。仍有问题时请复制下方诊断。vivo 的自启动、后台高耗电管理也可能影响运行，请在系统应用设置中检查。无需恢复出厂设置。", style = MaterialTheme.typography.bodySmall)
                 TextButton(onClick = {
                     launchSafely(context, "打开应用设置") {
                         context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri()))
@@ -822,7 +842,7 @@ private fun SettingsScreen(padding: PaddingValues, accessibilityEnabled: Boolean
             WarmCard {
                 Text("隐私说明", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Text("应用守护不读取其他应用的聊天、文字、图片或控件内容。随记只保存你主动填写的内容和选取的照片，并在本机加密；不上传日记、账号或设备标识。学习和使用记录仅保存在本机。")
-                Text("关闭系统里的“暖刻应用守护”即可立即停止全部拦截。", color = Sage)
+                Text("关闭系统里的“暖刻应用守护”即可立即停止全部拦截。", color = MaterialTheme.colorScheme.secondary)
             }
         }
         item {
@@ -833,22 +853,13 @@ private fun SettingsScreen(padding: PaddingValues, accessibilityEnabled: Boolean
                 Spacer(Modifier.height(8.dp))
                 when (val state = updateState) {
                     UpdateUiState.Idle -> Button(
-                        onClick = {
-                            updateState = UpdateUiState.Checking
-                            scope.launch {
-                                updateState = when (val result = updater.checkLatest()) {
-                                    UpdateCheckResult.UpToDate -> UpdateUiState.Current
-                                    is UpdateCheckResult.Available -> UpdateUiState.Available(result.release)
-                                    is UpdateCheckResult.Error -> UpdateUiState.Error(result.message)
-                                }
-                            }
-                        },
+                        onClick = ::checkForUpdates,
                         modifier = Modifier.fillMaxWidth(),
                     ) { Icon(Icons.Rounded.Refresh, null); Spacer(Modifier.size(8.dp)); Text("检查更新") }
-                    UpdateUiState.Checking -> Text("正在按你的要求连接 GitHub…", color = Sage)
+                    UpdateUiState.Checking -> Text("正在连接 GitHub…", color = MaterialTheme.colorScheme.secondary)
                     UpdateUiState.Current -> {
-                        Text("已经是最新版本。", color = Sage, fontWeight = FontWeight.Bold)
-                        TextButton(onClick = { updateState = UpdateUiState.Idle }) { Text("再次检查") }
+                        Text("已经是最新版本。", color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.Bold)
+                        TextButton(onClick = ::checkForUpdates) { Text("再次检查") }
                     }
                     is UpdateUiState.Available -> ReleaseCard(state.release) {
                         updateState = UpdateUiState.Downloading(state.release)
@@ -859,16 +870,21 @@ private fun SettingsScreen(padding: PaddingValues, accessibilityEnabled: Boolean
                             }
                         }
                     }
-                    is UpdateUiState.Downloading -> Text("正在下载并校验 ${state.release.version}…", color = Sage)
+                    is UpdateUiState.Downloading -> Text("正在下载并校验 ${state.release.version}…", color = MaterialTheme.colorScheme.secondary)
                     is UpdateUiState.Ready -> {
-                        Text("校验通过，可以交给 Android 安装。", color = Sage, fontWeight = FontWeight.Bold)
+                        Text("校验通过，可以交给 Android 安装。", color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.Bold)
                         Button(onClick = { launchSafely(context, "打开安装页面") { context.startActivity(updater.installIntent(state.apk)) } }, modifier = Modifier.fillMaxWidth()) {
                             Text("打开系统安装确认")
                         }
                     }
                     is UpdateUiState.Error -> {
                         Text(state.message, color = MaterialTheme.colorScheme.error)
-                        TextButton(onClick = { updateState = UpdateUiState.Idle }) { Text("返回") }
+                        Button(onClick = ::checkForUpdates, modifier = Modifier.fillMaxWidth()) { Text("重新检查") }
+                        TextButton(onClick = {
+                            launchSafely(context, "打开发布页") {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, ReleaseMetadata.page.toUri()))
+                            }
+                        }) { Text("打开 GitHub 发布页") }
                     }
                 }
             }
@@ -879,7 +895,7 @@ private fun SettingsScreen(padding: PaddingValues, accessibilityEnabled: Boolean
 @Composable
 private fun ReleaseCard(release: ReleaseInfo, onDownload: () -> Unit) {
     HorizontalDivider(Modifier.padding(vertical = 8.dp))
-    Text("发现 ${release.version}", fontWeight = FontWeight.Bold, color = Terracotta)
+    Text("发现 ${release.version}", fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
     Text(release.title)
     if (release.notes.isNotBlank()) {
         Text(release.notes, maxLines = 6, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
@@ -894,15 +910,19 @@ private fun RuleEditorDialog(initial: AppRule, onDismiss: () -> Unit, onSave: (A
     var daily by remember(initial) { mutableStateOf(initial.dailyLimitMinutes.toString()) }
     var cooldown by remember(initial) { mutableStateOf(initial.cooldownMinutes.toString()) }
     var reminder by remember(initial) { mutableStateOf(initial.reminder) }
-    val valid = listOf(session, daily, cooldown).all { it.toIntOrNull()?.let { value -> value > 0 } == true }
+    val single = session.toIntOrNull() ?: -1
+    val quota = daily.toIntOrNull() ?: -1
+    val valid = single >= 0 && quota >= 0 && single + quota > 0 &&
+        (single == 0 || (cooldown.toIntOrNull() ?: 0) > 0)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(initial.appLabel) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("填 0 可关闭其中一项上限，至少保留一项。", style = MaterialTheme.typography.bodySmall)
                 NumberInput(session, { session = it }, "连续使用上限（分钟）")
                 NumberInput(daily, { daily = it }, "每日累计上限（分钟）")
-                NumberInput(cooldown, { cooldown = it }, "冷静时间（分钟）")
+                if (single > 0) NumberInput(cooldown, { cooldown = it }, "单次用完后休息（分钟）")
                 OutlinedTextField(
                     value = reminder,
                     onValueChange = { reminder = it.take(100) },
@@ -919,7 +939,7 @@ private fun RuleEditorDialog(initial: AppRule, onDismiss: () -> Unit, onSave: (A
                         initial.copy(
                             sessionLimitMinutes = session.toInt(),
                             dailyLimitMinutes = daily.toInt(),
-                            cooldownMinutes = cooldown.toInt(),
+                            cooldownMinutes = cooldown.toIntOrNull()?.coerceAtLeast(1) ?: initial.cooldownMinutes,
                             reminder = reminder.trim(),
                         ),
                     )
@@ -945,10 +965,23 @@ private fun NumberInput(value: String, onValueChange: (String) -> Unit, label: S
 private data class InstalledApp(val packageName: String, val label: String)
 
 @Composable
-private fun AppPickerDialog(apps: List<InstalledApp>, onDismiss: () -> Unit, onChoose: (InstalledApp) -> Unit) {
+private fun AppPickerDialog(excluded: Set<String>, onDismiss: () -> Unit, onChoose: (InstalledApp) -> Unit) {
     var query by remember { mutableStateOf("") }
-    val filtered = remember(apps, query) {
-        apps.filter { it.label.contains(query, true) || it.packageName.contains(query, true) }
+    val context = androidx.compose.ui.platform.LocalContext.current.applicationContext
+    var apps by remember { mutableStateOf<List<InstalledApp>?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    var attempt by remember { mutableIntStateOf(0) }
+    LaunchedEffect(attempt) {
+        failed = false
+        try {
+            apps = withContext(Dispatchers.IO) { loadLaunchableApps(context) }
+        } catch (error: Exception) {
+            if (error is CancellationException) throw error
+            failed = true
+        }
+    }
+    val filtered = remember(apps, query, excluded) {
+        apps.orEmpty().filter { it.packageName !in excluded && (it.label.contains(query, true) || it.packageName.contains(query, true)) }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -963,7 +996,12 @@ private fun AppPickerDialog(apps: List<InstalledApp>, onDismiss: () -> Unit, onC
                     modifier = Modifier.fillMaxWidth(),
                 )
                 Spacer(Modifier.height(8.dp))
-                LazyColumn(Modifier.height(420.dp)) {
+                when {
+                    failed -> TextButton(onClick = { attempt++ }) { Text("读取应用失败，点击重试") }
+                    apps == null -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                    filtered.isEmpty() -> Text(if (query.isBlank()) "没有可添加的应用" else "没有匹配的应用")
+                }
+                LazyColumn(Modifier.height(360.dp)) {
                     items(filtered, key = InstalledApp::packageName) { app ->
                         Row(
                             modifier = Modifier.fillMaxWidth().clickable { onChoose(app) }.padding(vertical = 10.dp),
@@ -991,7 +1029,7 @@ private fun AppInitial(label: String) {
         Modifier.size(42.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label.take(1).ifBlank { "·" }, color = Sage, fontWeight = FontWeight.Bold)
+        Text(label.take(1).ifBlank { "·" }, color = MaterialTheme.colorScheme.onSecondaryContainer, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -1009,8 +1047,6 @@ private fun MetricCard(title: String, value: String, accent: Color, modifier: Mo
                 color = accent,
                 style = MaterialTheme.typography.titleLarge,
                 fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -1041,7 +1077,10 @@ private fun loadLaunchableApps(context: Context): List<InstalledApp> {
     return context.packageManager.queryIntentActivities(intent, PackageManager.MATCH_ALL)
         .asSequence()
         .filter { it.activityInfo.packageName !in safe }
-        .map { InstalledApp(it.activityInfo.packageName, it.loadLabel(context.packageManager).toString()) }
+        .map {
+            val pkg = it.activityInfo.packageName
+            InstalledApp(pkg, runCatching { it.loadLabel(context.packageManager).toString() }.getOrDefault(pkg))
+        }
         .distinctBy(InstalledApp::packageName)
         .sortedBy(InstalledApp::label)
         .toList()
@@ -1056,8 +1095,13 @@ private inline fun launchSafely(context: Context, operation: String, block: () -
     }
 }
 
+private fun durationLabel(millis: Long): String = when {
+    millis in 1L..59_999L -> "不足 1 分钟"
+    else -> "${millis / 60_000} 分钟"
+}
+
 private fun formatDuration(millis: Long): String {
-    val minutes = TimeUnit.MILLISECONDS.toMinutes(millis)
-    val seconds = TimeUnit.MILLISECONDS.toSeconds(millis) % 60
+    val minutes = TimeUnit.MILLISECONDS.toMinutes(millis + 999L)
+    val seconds = TimeUnit.MILLISECONDS.toSeconds(millis + 999L) % 60
     return "%02d:%02d".format(minutes, seconds)
 }

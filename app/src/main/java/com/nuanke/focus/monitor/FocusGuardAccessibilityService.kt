@@ -34,7 +34,6 @@ import com.nuanke.focus.domain.UsageClock
 import com.nuanke.focus.domain.DailyDurations
 import com.nuanke.focus.diagnostics.ServiceDiagnostics
 import java.time.LocalDate
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -94,6 +93,13 @@ class FocusGuardAccessibilityService : AccessibilityService() {
                 while (isActive) {
                     try {
                         store.snapshots.collect {
+                            val previous = snapshot
+                            if (previous != null && it.rules != previous.rules) {
+                                localCooldowns.keys.removeAll { pkg ->
+                                    val old = previous.rules.firstOrNull { rule -> rule.packageName == pkg }
+                                    it.rules.none { rule -> rule.enabled && rule.hasSameLimits(old) }
+                                }
+                            }
                             snapshot = it
                             refreshDate()
                             val stored = it.archive.days.firstOrNull { day -> day.date == usageDate }
@@ -138,6 +144,7 @@ class FocusGuardAccessibilityService : AccessibilityService() {
             if (!interactive()) { leaveForeground(); return@guarded }
             // Only our visible activity is a real app transition. Our overlay is not.
             if (foreground == packageName && !ServiceDiagnostics.activityVisible) return@guarded
+            if (foreground == activePackage || foreground == "com.android.systemui") return@guarded
             val ime = android.provider.Settings.Secure.getString(contentResolver, android.provider.Settings.Secure.DEFAULT_INPUT_METHOD)
                 ?.substringBefore('/')
             if (foreground == ime) return@guarded
@@ -186,7 +193,7 @@ class FocusGuardAccessibilityService : AccessibilityService() {
         val pkg = activePackage ?: return
         if (!interactive()) return
         val rule = data.rules.firstOrNull { it.packageName == pkg }
-        if (rule == null || !rule.enabled || pkg in safetyPackages(this)) {
+        if (rule == null || !rule.enabled) {
             overlay?.dismiss()
             entryTracker.releaseBlock()
             sessionElapsedMillis = 0
@@ -194,6 +201,7 @@ class FocusGuardAccessibilityService : AccessibilityService() {
         }
         refreshDate()
         val now = System.currentTimeMillis()
+        if ((localCooldowns[pkg] ?: Long.MAX_VALUE) <= now) localCooldowns.remove(pkg)
         val cooldown = maxOf(
             data.runtime.cooldowns.firstOrNull { it.packageName == pkg }?.untilEpochMillis ?: 0,
             localCooldowns[pkg] ?: 0,
@@ -214,31 +222,27 @@ class FocusGuardAccessibilityService : AccessibilityService() {
     }
 
     private fun block(rule: AppRule, decision: RuleDecision.Block) {
-        if (entryTracker.isBlocked(rule.packageName) || SystemClock.elapsedRealtime() < retryOverlayAfter) return
+        if (entryTracker.isBlocked(rule.packageName)) {
+            overlay?.update(rule.reminder, decision)
+            return
+        }
+        if (SystemClock.elapsedRealtime() < retryOverlayAfter || rule.packageName in safetyPackages(this)) return
         try {
             val currentOverlay = overlay ?: BlockOverlay(this).also { overlay = it }
-            currentOverlay.show(
-                rule.packageName, rule.appLabel,
-                if (decision.reason == BlockReason.COOLDOWN) "刚才的约定还在生效。${rule.reminder}" else rule.reminder,
-                decision.untilEpochMillis,
-            ) {
+            currentOverlay.show(rule.packageName, rule.appLabel, rule.reminder, decision) {
                 guarded("返回桌面") {
-                    // Keep the reminder visible if Android rejects the Home action.
-                    if (performGlobalAction(GLOBAL_ACTION_HOME)) {
-                        currentOverlay.dismiss()
-                        activePackage = null
-                        clock.reset(SystemClock.elapsedRealtime())
-                    }
+                    // Some launchers send no window change after a successful Home action.
+                    if (performGlobalAction(GLOBAL_ACTION_HOME)) leaveForeground()
                 }
             }
             if (entryTracker.markBlocked(rule.packageName)) {
                 flushPendingUsage()
                 sessionElapsedMillis = 0
-                if (decision.reason == BlockReason.SESSION_LIMIT || decision.reason == BlockReason.DAILY_LIMIT) {
-                    localCooldowns[rule.packageName] = decision.untilEpochMillis
-                    store.enqueue { store.setCooldown(rule.packageName, decision.untilEpochMillis) }
-                }
-                store.enqueue { store.recordBlockedAttempt() }
+                // Daily limits follow today's usage. Only a session can create a new cooldown.
+                val until = decision.untilEpochMillis.takeIf { decision.reason == BlockReason.SESSION_LIMIT }
+                if (until != null) localCooldowns[rule.packageName] = until
+                val date = usageDate
+                store.enqueue { store.recordBlock(rule, date, until) }
             }
         } catch (error: Exception) {
             // Do not count failed attachment or hammer WindowManager every tick.
@@ -270,6 +274,7 @@ class FocusGuardAccessibilityService : AccessibilityService() {
         connectionScope?.cancel()
         connectionScope = null
         snapshot = null
+        localCooldowns.clear()
         if (receiverRegistered) {
             runCatching { unregisterReceiver(screenReceiver) }
             receiverRegistered = false
@@ -293,6 +298,21 @@ private class BlockOverlay(private val service: AccessibilityService) {
     private val windowManager = service.getSystemService(WindowManager::class.java)
     private var view: View? = null
     private var packageName: String? = null
+    private var messageView: TextView? = null
+    private var remainingView: TextView? = null
+
+    /** Refresh text in place, without reattaching the overlay or recording another entry. */
+    fun update(message: String, decision: RuleDecision.Block) {
+        val remaining = (decision.untilEpochMillis - System.currentTimeMillis()).coerceAtLeast(1L)
+        val minutes = (remaining - 1) / 60_000 + 1
+        val hint = when (decision.reason) {
+            BlockReason.FOCUS -> "本轮专注还剩约 $minutes 分钟"
+            BlockReason.DAILY_LIMIT -> "今天的使用时间已用完，明天再来吧"
+            BlockReason.SESSION_LIMIT, BlockReason.COOLDOWN -> service.getString(R.string.block_remaining, minutes)
+        }
+        messageView?.let { if (it.text != message) it.text = message }
+        remainingView?.let { if (it.text != hint) it.text = hint }
+    }
 
     fun isShowingFor(candidate: String?): Boolean = view != null && candidate == packageName
 
@@ -300,7 +320,7 @@ private class BlockOverlay(private val service: AccessibilityService) {
         packageName: String,
         appLabel: String,
         message: String,
-        untilEpochMillis: Long,
+        decision: RuleDecision.Block,
         onConfirm: () -> Unit,
     ) {
         if (isShowingFor(packageName)) return
@@ -348,9 +368,6 @@ private class BlockOverlay(private val service: AccessibilityService) {
             gravity = Gravity.CENTER
         }
         val remaining = TextView(uiContext).apply {
-            val millis = (untilEpochMillis - System.currentTimeMillis()).coerceAtLeast(0)
-            val minutes = TimeUnit.MILLISECONDS.toMinutes(millis).coerceAtLeast(1)
-            text = service.getString(R.string.block_remaining, minutes)
             setTextColor(Color.rgb(102, 122, 85))
             textSize = 14f
             gravity = Gravity.CENTER
@@ -361,7 +378,7 @@ private class BlockOverlay(private val service: AccessibilityService) {
             isAllCaps = false
             textSize = 16f
             setTextColor(Color.WHITE)
-            background = rounded(Color.rgb(230, 111, 66), 18)
+            background = rounded(Color.rgb(173, 73, 37), 18)
             setPadding(dp(24), dp(12), dp(24), dp(12))
             setOnClickListener { onConfirm() }
         }
@@ -369,7 +386,8 @@ private class BlockOverlay(private val service: AccessibilityService) {
         card.addView(title)
         card.addView(body)
         card.addView(remaining)
-        card.addView(button, LinearLayout.LayoutParams(-1, dp(56)))
+        button.minimumHeight = dp(56)
+        card.addView(button, LinearLayout.LayoutParams(-1, -2))
         root.addView(card, LinearLayout.LayoutParams(-1, -2))
 
         val params = WindowManager.LayoutParams(
@@ -385,11 +403,16 @@ private class BlockOverlay(private val service: AccessibilityService) {
         }
         windowManager.addView(scroll, params)
         view = scroll
+        messageView = body
+        remainingView = remaining
+        update(message, decision)
     }
 
     fun dismiss() {
         view?.let { runCatching { windowManager.removeView(it) } }
         view = null
+        messageView = null
+        remainingView = null
         packageName = null
     }
 }

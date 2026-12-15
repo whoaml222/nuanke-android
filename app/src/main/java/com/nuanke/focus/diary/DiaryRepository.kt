@@ -6,6 +6,7 @@ import android.graphics.ImageDecoder
 import android.net.Uri
 import java.io.ByteArrayOutputStream
 import java.util.UUID
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,8 +37,7 @@ class DiaryRepository internal constructor(private val context: Context, private
         scope.launch {
             for (ignored in changes) {
                 delay(250)
-                runCatching { mutex.withLock { flushLocked() } }
-                    .onFailure { mutableStatus.value = "保存失败，内容仍在本次会话中；请勿退出，点此重试" }
+                saveNow()
             }
         }
     }
@@ -60,7 +60,6 @@ class DiaryRepository internal constructor(private val context: Context, private
                 synchronized(stateLock) { mutableEntries.value = mutableEntries.value.filterNot { entry -> expired.any { it.id == entry.id } } }
             }
             db.cleanPhotos(mutableEntries.value.flatMap { it.photos }.toSet())
-            mutableStatus.value = "已保存到本机"
         }
     }
 
@@ -98,7 +97,24 @@ class DiaryRepository internal constructor(private val context: Context, private
         mutableStatus.value = "保存中…"
         changes.trySend(Unit)
     }
-    fun retrySave() { changes.trySend(Unit) }
+    fun retrySave() {
+        scope.launch { saveNow() }
+    }
+
+    /** Leave the editor only after the last accepted change has reached encrypted storage. */
+    suspend fun saveNow(): Boolean = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            try {
+                flushLocked()
+                synchronized(stateLock) { pending.isEmpty() }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                mutableStatus.value = "保存失败，草稿仍在本次会话中。请勿退出，点此重试。"
+                false
+            }
+        }
+    }
 
     private fun flushLocked() {
         val batch = synchronized(stateLock) { pending.toMap().also { pending.clear() } }
@@ -132,17 +148,26 @@ class DiaryRepository internal constructor(private val context: Context, private
             // Decode before the transaction; no raw source file or location metadata is retained.
             val images = selected.map { UUID.randomUUID().toString() to importPhoto(it) }
             flushLocked()
+            val latest = mutableEntries.value.first { it.id == id }
+            check(latest.deletedAt == null)
+            val photoIds = images.map { it.first }
+            val next = latest.copy(photos = latest.photos + photoIds, updatedAt = System.currentTimeMillis()).validated()
+            // Do not hold the UI's edit lock while encrypting and writing photos.
+            db.transaction {
+                images.forEach { (photoId, bytes) -> db.putPhoto(photoId, bytes) }
+                db.write(next)
+            }
             synchronized(stateLock) {
-                val latest = mutableEntries.value.first { it.id == id }
-                check(latest.deletedAt == null)
-                val next = latest.copy(photos = latest.photos + images.map { it.first }, updatedAt = System.currentTimeMillis()).validated()
-                db.transaction {
-                    images.forEach { (photoId, bytes) -> db.putPhoto(photoId, bytes) }
-                    db.write(next)
+                val currentEntry = mutableEntries.value.first { it.id == id }
+                val merged = if (currentEntry == latest) {
+                    pending.remove(id)
+                    next
+                } else {
+                    currentEntry.copy(photos = (currentEntry.photos + photoIds).take(DiaryEntry.MAX_PHOTOS))
+                        .validated().also(::enqueue)
                 }
-                // The new snapshot incorporates edits made while the source image was decoding.
-                pending.remove(id)
-                mutableEntries.value = mutableEntries.value.map { if (it.id == id) next else it }
+                mutableEntries.value = mutableEntries.value.map { if (it.id == id) merged else it }
+                if (pending.isEmpty()) mutableStatus.value = "已保存到本机"
             }
             images.size
         }

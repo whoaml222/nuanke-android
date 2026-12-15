@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2
+
+- Restore elapsed focus and break phases against their scheduled boundaries. Credit study time to the correct local dates, reject duplicate transitions and use the Android notification countdown.
+- Allow timer-only sessions while the guard is unavailable. Keep unsent focus settings across tabs and show all custom controls without horizontal scrolling.
+- Re-arm reminders after Home even when the launcher emits no window change. Refresh the existing reminder in place. Re-evaluate daily limits after edits and discard obsolete cooldowns.
+- Load the application picker off the UI thread, show today's usage, allow either limit to be disabled and ask before removing a rule.
+- Show seven consecutive local dates, including days with zero minutes. Use a smaller set of vector icons.
+- Flush diary edits before leaving the editor, preserve filters within an unlocked session, show all retained trash, and surface import and backup errors in context.
+- Match the exact versioned GitHub assets and checksum. Add localized manual retry, connection cancellation and a release-page link. No new permissions or scheduled network requests.
+
 ## 0.3.1
 
 - Fix omitted default diary dates changing on a later reload: persist all fields explicitly and recover missing legacy dates from creation timestamps.

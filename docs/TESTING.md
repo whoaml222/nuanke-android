@@ -4,7 +4,13 @@
 
 Run `./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease` with JDK 17.
 
-The suite contains the original 40 guard/focus cases (22 pure JVM and 18 Robolectric framework cases), plus 44 diary cases (16 pure JVM cases and 14 framework scenarios on each of API 28 and API 34):
+The suite combines pure JVM checks with Robolectric framework scenarios on API 28 and 34. Coverage includes the following.
+
+- missed focus and rest phases, single final notification, partial stops, duplicate recovery and midnight accounting
+- Android private countdown flags, a Home action with no launcher callback and an existing overlay updated in place
+- changing or removing a rule while its cooldown write is pending, daily quota edits and seven calendar days spanning New Year
+- exact release filenames, checksum pairing, missing and ambiguous assets, localization of network failures and redaction of raw exceptions
+- explicit diary save failure, retention of the latest draft and immediate retry
 
 - system authorization matching, including shortened component names;
 - accessibility connect, unbind, reconnect, and pending-write teardown;

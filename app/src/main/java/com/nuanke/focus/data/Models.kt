@@ -11,7 +11,11 @@ data class AppRule(
     val dailyLimitMinutes: Int = 60,
     val cooldownMinutes: Int = 30,
     val reminder: String = "先把这一刻留给真正重要的事吧。",
-)
+) {
+    fun hasSameLimits(other: AppRule?): Boolean = other != null && packageName == other.packageName &&
+        enabled == other.enabled && sessionLimitMinutes == other.sessionLimitMinutes &&
+        dailyLimitMinutes == other.dailyLimitMinutes && cooldownMinutes == other.cooldownMinutes
+}
 
 @Serializable
 data class DayStats(

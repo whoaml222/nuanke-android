@@ -15,7 +15,6 @@ import com.nuanke.focus.R
 import com.nuanke.focus.data.AppStore
 import com.nuanke.focus.data.FocusPhase
 import com.nuanke.focus.data.FocusState
-import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.Dispatchers
@@ -131,35 +130,45 @@ class FocusTimerService : Service() {
     private fun launchTicker() {
         timerJob?.cancel()
         timerJob = scope.launch {
+            var displayed: FocusState? = null
             while (state.running) {
                 stateLock.withLock {
                     val now = System.currentTimeMillis()
-                    if (state.running && now >= state.phaseEndsAtEpochMillis) transitionPhase(now)
+                    if (state.running && now >= state.phaseEndsAtEpochMillis) reconcile(now, stop = false)
+                    if (state.running && displayed != state) {
+                        // Android renders the countdown. Only update the notification when the phase changes.
+                        runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(state)) }
+                            .onSuccess { displayed = state }
+                            .onFailure {
+                                displayed = state
+                                ServiceDiagnostics.error(this@FocusTimerService, "更新专注通知", it)
+                            }
+                    }
                 }
                 if (!state.running) break
-                getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification(state))
-                delay(1_000)
+                delay((state.phaseEndsAtEpochMillis - System.currentTimeMillis()).coerceIn(1L, 15_000L))
             }
         }
     }
 
-    private suspend fun transitionPhase(now: Long) {
+    private suspend fun reconcile(now: Long, stop: Boolean) {
         val previous = state
-        val transition = FocusCycle.advance(state, now)
-        val accepted = store.commitFocus(previous, transition.state, transition.completedFocusMillis, transition.completedFocusMillis > 0)
-        state = if (accepted) transition.state else store.currentFocusState()
-        if (!accepted) return
-        when (transition.event) {
+        val progress = FocusCycle.progress(previous, now, stop)
+        val accepted = store.commitFocus(previous, progress.state, progress.periods)
+        state = if (accepted) progress.state else store.currentFocusState()
+        if (accepted) when (progress.event) {
             FocusCycleEvent.SESSION_COMPLETED -> announce(
                 title = "专注完成",
-                message = "完成了 ${previous.totalRounds} 轮，辛苦了，记得舒展一下。",
+                message = "完成了 ${state.totalRounds} 轮，辛苦了，记得舒展一下。",
             )
             FocusCycleEvent.FOCUS_ENDED_FOR_BREAK -> announce(
                 title = "本轮专注结束",
-                message = "第 ${previous.currentRound} 轮完成，休息 ${state.breakMinutes} 分钟。",
+                message = "第 ${state.currentRound} 轮完成，休息 ${state.breakMinutes} 分钟。",
             )
             FocusCycleEvent.FOCUS_STARTED -> announceFocusStarted(state)
-            FocusCycleEvent.NONE -> Unit
+            FocusCycleEvent.NONE -> if (stop && previous.running) {
+                announce("专注已结束", "本次专注已由你手动结束。")
+            }
         }
         if (!state.running) {
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -168,24 +177,15 @@ class FocusTimerService : Service() {
     }
 
     private suspend fun stopTimer() {
-        state = store.currentFocusState()
-        val wasRunning = state.running
         timerJob?.cancel()
-        val previous = state
-        state = state.copy(running = false, phase = FocusPhase.COMPLETED)
-        val partialMillis = if (wasRunning && previous.phase == FocusPhase.FOCUS) {
-            (previous.focusMinutes * 60_000L - (previous.phaseEndsAtEpochMillis - System.currentTimeMillis()).coerceAtLeast(0))
-                .coerceIn(0, previous.focusMinutes * 60_000L)
-        } else 0L
-        store.commitFocus(previous, state, partialMillis)
-        if (wasRunning) {
-            announce(
-                title = "专注已结束",
-                message = "本次专注已由你手动结束。",
-            )
+        state = store.currentFocusState()
+        if (!state.running) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        reconcile(System.currentTimeMillis(), stop = true)
+        if (state.running) launchTicker()
     }
 
     private fun announceFocusStarted(value: FocusState) {
@@ -228,19 +228,21 @@ class FocusTimerService : Service() {
             Intent(this, FocusTimerService::class.java).setAction(ACTION_STOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        val remaining = (value.phaseEndsAtEpochMillis - System.currentTimeMillis()).coerceAtLeast(0)
-        val minutes = TimeUnit.MILLISECONDS.toMinutes(remaining)
-        val seconds = TimeUnit.MILLISECONDS.toSeconds(remaining) % 60
         val phaseText = if (value.phase == FocusPhase.BREAK) "休息" else "专注"
         val task = value.taskLabel.ifBlank { "此刻的一件事" }
         return NotificationCompat.Builder(this, TIMER_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("$phaseText · ${value.currentRound}/${value.totalRounds} 轮")
-            .setContentText("$task · %02d:%02d".format(minutes, seconds))
+            .setContentTitle(if (value.running) "$phaseText · ${value.currentRound}/${value.totalRounds} 轮" else "正在准备专注")
+            .setContentText(if (value.running) task else "正在读取计时进度…")
+            .setWhen(value.phaseEndsAtEpochMillis)
+            .setShowWhen(value.running)
+            .setUsesChronometer(value.running)
+            .setChronometerCountDown(true)
+            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setContentIntent(openIntent)
             .setOngoing(value.running)
             .setOnlyAlertOnce(true)
-            .addAction(0, "结束", stopIntent)
+            .apply { if (value.running) addAction(0, "结束", stopIntent) }
             .build()
     }
 

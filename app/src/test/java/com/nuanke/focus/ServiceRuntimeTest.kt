@@ -13,6 +13,8 @@ import com.nuanke.focus.data.FocusPhase
 import com.nuanke.focus.data.FocusState
 import com.nuanke.focus.diagnostics.ServiceDiagnostics
 import com.nuanke.focus.focus.FocusTimerService
+import com.nuanke.focus.focus.FocusPeriod
+import com.nuanke.focus.focus.FocusCycle
 import com.nuanke.focus.monitor.FocusGuardAccessibilityService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineScope
@@ -126,13 +128,24 @@ class ServiceRuntimeTest {
             assertEquals(countBefore + 1, io { store.todayStats.first() }.blockedAttempts)
             assertNull(ServiceDiagnostics.health.value.issue)
             assertEquals(0L, ReflectionHelpers.getField<Long>(service, "sessionElapsedMillis"))
-            // Expiry must release the same visible entry instead of immediately retriggering its old session limit.
-            io { store.setCooldown(rule.packageName, System.currentTimeMillis() - 1) }
-            ReflectionHelpers.getField<MutableMap<String, Long>>(service, "localCooldowns").clear()
-            awaitMain {
-                ReflectionHelpers.getField<com.nuanke.focus.data.StoreSnapshot?>(service, "snapshot")
-                    ?.runtime?.cooldowns?.firstOrNull { it.packageName == rule.packageName }?.untilEpochMillis?.let { it < System.currentTimeMillis() } == true
-            }
+            // Some launchers skip the Home event. Returning to the same app is still a new entry.
+            val scroll = ReflectionHelpers.getField<android.widget.ScrollView>(overlay, "view")
+            val card = (scroll.getChildAt(0) as android.view.ViewGroup).getChildAt(0) as android.view.ViewGroup
+            assertTrue(card.getChildAt(card.childCount - 1).performClick())
+            assertNull(ReflectionHelpers.getField<Any?>(service, "activePackage"))
+            assertNull(ReflectionHelpers.getField<Any?>(overlay, "view"))
+            event(service, rule.packageName)
+            assertNotNull(ReflectionHelpers.getField<Any?>(overlay, "view"))
+            io { store.todayStats.first { it.blockedAttempts == countBefore + 2 } }
+            // Changing only the reminder updates the existing window without ending cooldown.
+            val current = ReflectionHelpers.getField<android.view.View>(overlay, "view")
+            io { store.upsertRule(rule.copy(reminder = "继续读书")) }
+            awaitMain { ReflectionHelpers.getField<android.widget.TextView>(overlay, "messageView").text == "继续读书" }
+            assertSame(current, ReflectionHelpers.getField<android.view.View>(overlay, "view"))
+            assertEquals(countBefore + 2, io { store.todayStats.first() }.blockedAttempts)
+            io { store.upsertRule(rule.copy(sessionLimitMinutes = 2)) }
+            awaitMain { ReflectionHelpers.getField<Any?>(overlay, "view") == null }
+            assertTrue(io { store.runtimeState.first() }.cooldowns.none { it.packageName == rule.packageName })
             ReflectionHelpers.callInstanceMethod<Unit>(service, "evaluateActivePackage")
             assertNull(ReflectionHelpers.getField<Any?>(overlay, "view"))
             ServiceDiagnostics.activityVisible(true)
@@ -144,6 +157,48 @@ class ServiceRuntimeTest {
             event(service, rule.packageName)
             assertNull(ReflectionHelpers.getField<Any?>(service, "activePackage"))
         } finally { controller.destroy() }
+    }
+
+    @Test fun `daily quota is recalculated after an edit and never creates a session cooldown`() {
+        val rule = AppRule("video.daily", "测试应用", sessionLimitMinutes = 0, dailyLimitMinutes = 1)
+        io {
+            store.upsertRule(rule)
+            store.addAppUsage(rule.packageName, 60_000L, java.time.LocalDate.now().atTime(12, 0)
+                .atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli())
+            store.todayStats.first { (it.appUsageMillis[rule.packageName] ?: 0) >= 60_000L }
+        }
+        val before = io { store.todayStats.first() }.blockedAttempts
+        val controller = Robolectric.buildService(FocusGuardAccessibilityService::class.java).create()
+        val service = controller.get()
+        try {
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            awaitMain { ServiceDiagnostics.health.value.ready }
+            event(service, rule.packageName)
+            io { store.todayStats.first { it.blockedAttempts == before + 1 } }
+            val overlay = ReflectionHelpers.getField<Any>(service, "overlay")
+            val hint = ReflectionHelpers.getField<android.widget.TextView>(overlay, "remainingView")
+            assertTrue(hint.text.contains("明天"))
+            assertTrue(io { store.runtimeState.first() }.cooldowns.none { it.packageName == rule.packageName })
+            io { store.upsertRule(rule.copy(dailyLimitMinutes = 300)) }
+            awaitMain { ReflectionHelpers.getField<Any?>(overlay, "view") == null }
+        } finally { controller.destroy() }
+    }
+
+    @Test fun `deleting or disabling a rule also discards its pending cooldown`() = io {
+        val rule = AppRule("video.remove", "测试删除")
+        val date = java.time.LocalDate.now().toString()
+        val until = System.currentTimeMillis() + 60_000L
+        store.upsertRule(rule)
+        store.recordBlock(rule, date, until)
+        store.runtimeState.first { s -> s.cooldowns.any { it.packageName == rule.packageName } }
+        store.upsertRule(rule.copy(enabled = false))
+        store.runtimeState.first { s -> s.cooldowns.none { it.packageName == rule.packageName } }
+        store.upsertRule(rule)
+        store.recordBlock(rule, date, until)
+        store.deleteRule(rule.packageName)
+        store.recordBlock(rule, date, until)
+        val current = store.snapshots.first { s -> s.rules.none { it.packageName == rule.packageName } }
+        assertFalse(current.runtime.cooldowns.any { it.packageName == rule.packageName })
     }
 
     @Test fun `failed overlay attachment does not count or prevent later retry`() {
@@ -211,13 +266,52 @@ class ServiceRuntimeTest {
         val state = FocusState(running = true, phase = FocusPhase.FOCUS, phaseEndsAtEpochMillis = System.currentTimeMillis(), totalRounds = 1)
         store.setFocusState(state)
         val done = state.copy(running = false, phase = FocusPhase.COMPLETED)
-        assertTrue(store.commitFocus(state, done, 60000, true))
-        assertFalse(store.commitFocus(state, done, 60000, true))
+        assertTrue(store.commitFocus(state, done, listOf(FocusPeriod(state.phaseEndsAtEpochMillis, 60000, true))))
+        assertFalse(store.commitFocus(state, done, listOf(FocusPeriod(state.phaseEndsAtEpochMillis, 60000, true))))
         assertEquals(before + 60000, store.statsArchive.first { it.days.sumOf { day -> day.focusMillis } == before + 60000 }.days.sumOf { it.focusMillis })
         val partial = state.copy(phaseEndsAtEpochMillis = System.currentTimeMillis() + 60000)
         store.setFocusState(partial)
-        assertTrue(store.commitFocus(partial, done, 20000))
+        assertTrue(store.commitFocus(partial, done, listOf(FocusPeriod(System.currentTimeMillis(), 20000, false))))
         assertEquals(before + 80000, store.statsArchive.first { it.days.sumOf { day -> day.focusMillis } == before + 80000 }.days.sumOf { it.focusMillis })
+    }
+
+    @Test fun `late recovery assigns each completed period to its own day exactly once`() = io {
+        val before = store.statsArchive.first().days.associateBy { it.date }
+        val midnight = java.time.LocalDate.now().atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+        val first = FocusState(running = true, phase = FocusPhase.FOCUS, phaseEndsAtEpochMillis = midnight,
+            focusMinutes = 1, breakMinutes = 1, totalRounds = 2)
+        val result = FocusCycle.progress(first, midnight + 125_000L)
+        store.setFocusState(first)
+        assertTrue(store.commitFocus(first, result.state, result.periods))
+        assertFalse(store.commitFocus(first, result.state, result.periods))
+        val expected = before.values.sumOf { it.focusCompletions } + 2
+        val days = store.statsArchive.first { it.days.sumOf { d -> d.focusCompletions } == expected }.days
+        for (date in listOf(java.time.LocalDate.now().minusDays(1), java.time.LocalDate.now())) {
+            val old = before[date.toString()]
+            val day = days.single { it.date == date.toString() }
+            assertEquals((old?.focusMillis ?: 0L) + 60_000L, day.focusMillis)
+            assertEquals((old?.focusCompletions ?: 0) + 1, day.focusCompletions)
+        }
+    }
+
+    @Test fun `restore catches up instead of restarting an already finished cycle`() {
+        val now = System.currentTimeMillis()
+        val old = FocusState(running = true, phase = FocusPhase.FOCUS, phaseEndsAtEpochMillis = now - 180_000L,
+            focusMinutes = 1, breakMinutes = 1, totalRounds = 2)
+        val before = io { store.statsArchive.first() }.days
+        io { store.setFocusState(old) }
+        val controller = Robolectric.buildService(FocusTimerService::class.java).create()
+        try {
+            controller.get().onStartCommand(null, 0, 1)
+            awaitMain {
+                shadowOf(app.getSystemService(NotificationManager::class.java)).getNotification(1002)
+                    ?.extras?.getString(android.app.Notification.EXTRA_TITLE) == "专注完成"
+            }
+            assertFalse(io { store.currentFocusState() }.running)
+            val expected = before.sumOf { it.focusCompletions } + 2
+            val stats = io { store.statsArchive.first { it.days.sumOf { d -> d.focusCompletions } == expected } }
+            assertEquals(before.sumOf { it.focusMillis } + 120_000L, stats.days.sumOf { it.focusMillis })
+        } finally { controller.destroy() }
     }
 
     @Test fun `timer start duplicate start and stop persist and notify`() {
@@ -230,6 +324,12 @@ class ServiceRuntimeTest {
             service.onStartCommand(start, 0, 1)
             awaitMain { ReflectionHelpers.getField<FocusState>(service, "state").running }
             val initial = io { store.focusState.first { it.running } }
+            val notifications = shadowOf(app.getSystemService(NotificationManager::class.java))
+            awaitMain { notifications.getNotification(1001)?.`when` == initial.phaseEndsAtEpochMillis }
+            val notice = notifications.getNotification(1001)
+            assertTrue(notice.extras.getBoolean(android.app.Notification.EXTRA_SHOW_CHRONOMETER))
+            assertTrue(notice.extras.getBoolean(android.app.Notification.EXTRA_CHRONOMETER_COUNT_DOWN))
+            assertEquals(android.app.Notification.VISIBILITY_PRIVATE, notice.visibility)
             service.onStartCommand(start, 0, 2)
             dispatcher.scheduler.runCurrent()
             assertEquals(initial, io { store.focusState.first() })

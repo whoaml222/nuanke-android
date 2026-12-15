@@ -5,6 +5,9 @@ import android.app.TimePickerDialog
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import kotlinx.coroutines.flow.filterNotNull
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -12,7 +15,10 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import com.nuanke.focus.ui.WarmIcons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -42,14 +48,27 @@ import kotlinx.coroutines.launch
 @Composable
 internal fun DiaryRoot(activity: DiaryActivity, repository: DiaryRepository, store: AppStore) {
     val unlocked = activity.unlocked
+    val scope = rememberCoroutineScope()
+    var closing by remember { mutableStateOf(false) }
+    fun finishEntry() {
+        val id = activity.editorId ?: return
+        if (closing) return
+        closing = true
+        scope.launch {
+            try {
+                if (repository.saveNow() && activity.unlocked && activity.editorId == id) activity.editorId = null
+            } finally { closing = false }
+        }
+    }
+    BackHandler(unlocked && activity.editorId != null) { finishEntry() }
     Scaffold(
         topBar = { TopAppBar(
             title = { Text(if (activity.editorId == null || !unlocked) "随记" else "留给自己的一页") },
             navigationIcon = { IconButton(onClick = {
-                if (unlocked && activity.editorId != null) activity.editorId = null else activity.leave("TODAY")
+                if (unlocked && activity.editorId != null) finishEntry() else activity.leave("TODAY")
             }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") } },
             actions = {
-                if (unlocked && activity.editorId != null) TextButton(onClick = { activity.editorId = null }) { Text("完成") }
+                if (unlocked && activity.editorId != null) TextButton(onClick = ::finishEntry, enabled = !closing) { Text(if (closing) "保存中" else "完成") }
                 if (unlocked) IconButton(onClick = activity::lock) { Icon(Icons.Rounded.Lock, "锁定随记") }
             },
             colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background),
@@ -57,7 +76,7 @@ internal fun DiaryRoot(activity: DiaryActivity, repository: DiaryRepository, sto
         bottomBar = { if (activity.editorId == null || !unlocked) DiaryNavigation(activity) },
     ) { padding ->
         if (!unlocked) {
-            Column(Modifier.fillMaxSize().padding(padding).padding(28.dp), verticalArrangement = Arrangement.Center,
+            Column(Modifier.fillMaxSize().padding(padding).verticalScroll(rememberScrollState()).padding(28.dp), verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(Icons.Rounded.Lock, null, Modifier.size(48.dp), tint = MaterialTheme.colorScheme.secondary)
                 Spacer(Modifier.height(24.dp))
@@ -72,7 +91,7 @@ internal fun DiaryRoot(activity: DiaryActivity, repository: DiaryRepository, sto
                 if (activity.authMessage.isNotBlank()) Text(activity.authMessage, color = MaterialTheme.colorScheme.error)
             }
         } else {
-            DiaryUnlocked(activity, repository, store, Modifier.padding(padding))
+            DiaryUnlocked(activity, repository, store, Modifier.padding(padding), closing)
         }
     }
 }
@@ -80,8 +99,8 @@ internal fun DiaryRoot(activity: DiaryActivity, repository: DiaryRepository, sto
 @Composable
 private fun DiaryNavigation(activity: DiaryActivity) {
     NavigationBar {
-        listOf(Triple("TODAY", "今天", Icons.Rounded.Home), Triple("RULES", "限制", Icons.Rounded.Security),
-            Triple("DIARY", "随记", Icons.Rounded.EditNote), Triple("STATS", "回顾", Icons.Rounded.BarChart)).forEach { (key, title, icon) ->
+        listOf(Triple("TODAY", "今天", Icons.Rounded.Home), Triple("RULES", "限制", WarmIcons.Shield),
+            Triple("DIARY", "随记", WarmIcons.Diary), Triple("STATS", "回顾", WarmIcons.Chart)).forEach { (key, title, icon) ->
             NavigationBarItem(selected = key == "DIARY", onClick = { if (key != "DIARY") activity.leave(key) },
                 icon = { Icon(icon, null) }, label = { Text(title) })
         }
@@ -89,7 +108,7 @@ private fun DiaryNavigation(activity: DiaryActivity) {
 }
 
 @Composable
-private fun DiaryUnlocked(activity: DiaryActivity, repository: DiaryRepository, store: AppStore, modifier: Modifier) {
+private fun DiaryUnlocked(activity: DiaryActivity, repository: DiaryRepository, store: AppStore, modifier: Modifier, closing: Boolean) {
     val entries by repository.entries.collectAsStateWithLifecycle()
     val saveStatus by repository.status.collectAsStateWithLifecycle()
     val today by store.todayStats.collectAsStateWithLifecycle(initialValue = DayStats(LocalDate.now().toString()))
@@ -100,25 +119,27 @@ private fun DiaryUnlocked(activity: DiaryActivity, repository: DiaryRepository, 
     var busy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
     var trash by remember { mutableStateOf(false) }
+    val filters = remember(trash) { DiaryFilters() }
     var tools by remember { mutableStateOf(false) }
     var deleteId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(loadAttempt) {
         loadFailure = false
         try { repository.load(); loaded = true } catch (_: Exception) { loadFailure = true }
     }
-    LaunchedEffect(activity.photoRequest, loaded) {
-        val request = activity.photoRequest ?: return@LaunchedEffect
+    LaunchedEffect(activity, loaded) {
         if (!loaded) return@LaunchedEffect
-        activity.photoRequest = null
-        busy = true
-        try {
-            val count = withContext(kotlinx.coroutines.NonCancellable) { repository.addPhotos(request.first, request.second) }
-            message = "已加入 $count 张照片，每篇最多 6 张。"
-        } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-        catch (_: Exception) { message = "照片未导入，请检查图片是否可读及手机剩余空间，再重试。" }
-        finally { busy = false }
+        // Consuming the request must not cancel the coroutine that reports its outcome.
+        snapshotFlow { activity.photoRequest }.filterNotNull().collect { request ->
+            activity.photoRequest = null
+            busy = true
+            try {
+                val count = withContext(kotlinx.coroutines.NonCancellable) { repository.addPhotos(request.first, request.second) }
+                message = "已加入 $count 张照片，每篇最多 6 张。"
+            } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
+            catch (_: Exception) { message = "照片未导入，请检查图片是否可读及手机剩余空间，再重试。" }
+            finally { busy = false }
+        }
     }
-    BackHandler(activity.editorId != null) { activity.editorId = null }
     if (!loaded) {
         Column(modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
             if (loadFailure) {
@@ -144,12 +165,12 @@ private fun DiaryUnlocked(activity: DiaryActivity, repository: DiaryRepository, 
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (current != null) {
             key(current.id) {
-                DiaryEditor(current, today, repository, saveStatus, busy,
+                DiaryEditor(current, today, repository, saveStatus, busy || closing,
                     onPhotos = { activity.choosePhotos(current.id) },
                     onTrash = { repository.edit(current.id) { it.copy(deletedAt = System.currentTimeMillis()) }; activity.editorId = null })
             }
         } else {
-            DiaryList(entries, trash, onTrash = { trash = !trash }, onTools = { tools = true },
+            DiaryList(entries, trash, filters, onTrash = { trash = !trash }, onTools = { tools = true },
                 onCreate = { runCatching { activity.editorId = repository.create() }.onFailure { message = "暂时无法新建，请检查空间或先备份。" } },
                 onOpen = { activity.editorId = it.id },
                 onRestore = { entry -> repository.edit(entry.id) { it.copy(deletedAt = null) } },
@@ -169,7 +190,7 @@ private fun DiaryUnlocked(activity: DiaryActivity, repository: DiaryRepository, 
         }) { Text("永久删除") } }, dismissButton = { TextButton(onClick = { deleteId = null }) { Text("保留") } },
     )
     if (tools) AlertDialog(onDismissRequest = { tools = false }, title = { Text("备份与隐私") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("日记和照片在本机加密保存，不上传。卸载或清除数据会丢失未备份的内容。")
             Text("备份包含回收站，以独立密码加密。请妥善保管密码，暖刻无法找回。单个备份上限 64 MB。")
             Text("恢复只添加本机不存在的日记，不覆盖已有内容。文件选择器若选了云盘，备份文件会由你选择的服务保存。")
@@ -178,9 +199,11 @@ private fun DiaryUnlocked(activity: DiaryActivity, repository: DiaryRepository, 
         }
     }, confirmButton = { TextButton(onClick = { tools = false }) { Text("知道了") } })
     val document = activity.documentRequest
-    if (document != null) BackupPasswordDialog(document.first, busy,
+    var backupError by remember(document) { mutableStateOf("") }
+    if (document != null) BackupPasswordDialog(document.first, busy, backupError,
         onDismiss = { if (!busy) activity.documentRequest = null },
         onSubmit = { password ->
+            backupError = ""
             busy = true
             scope.launch {
                 try {
@@ -188,29 +211,54 @@ private fun DiaryUnlocked(activity: DiaryActivity, repository: DiaryRepository, 
                     else { val count = repository.restore(document.second, password); message = "已恢复 $count 篇随记，已有内容未被覆盖。" }
                     activity.documentRequest = null
                 } catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
-                catch (_: Exception) { message = if (document.first) "备份未完成：检查剩余空间与 64 MB 大小限制。未完成文件不可用于恢复。" else "恢复失败：密码错误、文件损坏、版本不支持或空间不足。原日记未被覆盖。" }
+                catch (_: Exception) {
+                    backupError = if (document.first) "备份未完成，请检查剩余空间和 64 MB 大小限制。未完成文件不可用于恢复。"
+                    else "恢复失败，请检查密码、文件和剩余空间。原日记未被覆盖。"
+                }
                 finally { password.fill('\u0000'); busy = false }
             }
         })
 }
 
+private class DiaryFilters {
+    val query = mutableStateOf("")
+    val month = mutableStateOf(YearMonth.now())
+    val day = mutableStateOf<LocalDate?>(null)
+}
+
 @Composable
-private fun DiaryList(entries: List<DiaryEntry>, trash: Boolean, onTrash: () -> Unit, onTools: () -> Unit,
+private fun DiaryList(entries: List<DiaryEntry>, trash: Boolean, filters: DiaryFilters, onTrash: () -> Unit, onTools: () -> Unit,
     onCreate: () -> Unit, onOpen: (DiaryEntry) -> Unit, onRestore: (DiaryEntry) -> Unit, onDelete: (DiaryEntry) -> Unit) {
-    var query by remember { mutableStateOf("") }
-    var month by remember { mutableStateOf(YearMonth.now()) }
-    var day by remember { mutableStateOf<LocalDate?>(null) }
+    var query by filters.query
+    var month by filters.month
+    var day by filters.day
+    var pickDate by remember { mutableStateOf(false) }
     val context = LocalContext.current
-    val visible = entries.filter { (it.deletedAt != null) == trash && it.matches(query) &&
-        (query.isNotBlank() || (day?.toString()?.let { chosen -> it.date == chosen } ?: it.date.startsWith(month.toString()))) }
-        .sortedWith(DiaryEntry.NEWEST_FIRST)
+    if (pickDate) DisposableEffect(context) {
+        val selected = day ?: month.atDay(1)
+        val dialog = DatePickerDialog(context, { _, year, m, d ->
+            val chosen = LocalDate.of(year, m + 1, d)
+            day = chosen
+            month = YearMonth.from(chosen)
+        }, selected.year, selected.monthValue - 1, selected.dayOfMonth)
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.setOnDismissListener { pickDate = false }
+        dialog.show()
+        onDispose { dialog.setOnDismissListener(null); dialog.dismiss() }
+    }
+    val visible = remember(entries, trash, query, month, day) {
+        entries.filter { (it.deletedAt != null) == trash && it.matches(query) &&
+            (trash || query.isNotBlank() || (day?.toString()?.let { chosen -> it.date == chosen } ?: it.date.startsWith(month.toString()))) }
+            .sortedWith(DiaryEntry.NEWEST_FIRST)
+    }
+    val grouped = remember(visible) { visible.groupBy { it.date } }
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 12.dp, bottom = 100.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item {
                 Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)) {
                     Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(if (trash) Icons.Rounded.Inventory2 else Icons.Rounded.AutoStories, null, tint = MaterialTheme.colorScheme.secondary)
+                        Icon(if (trash) Icons.Rounded.Delete else WarmIcons.Diary, null, tint = MaterialTheme.colorScheme.secondary)
                         Text(if (trash) "暂时收起的片段" else "把这一刻，留给自己", style = MaterialTheme.typography.titleLarge)
                         Text(if (trash) "删除 30 天后，下次打开随记时自动清理。" else "不必写得很好，一句话也值得留下。",
                             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -221,7 +269,7 @@ private fun DiaryList(entries: List<DiaryEntry>, trash: Boolean, onTrash: () -> 
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(if (trash) "回收站" else "我的随记", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                     TextButton(onClick = onTrash) { Text(if (trash) "返回随记" else "回收站") }
-                    IconButton(onClick = onTools) { Icon(Icons.Rounded.MoreHoriz, "备份与隐私") }
+                    IconButton(onClick = onTools) { Icon(Icons.Rounded.MoreVert, "备份与隐私") }
                 }
             }
             item {
@@ -231,23 +279,15 @@ private fun DiaryList(entries: List<DiaryEntry>, trash: Boolean, onTrash: () -> 
                     trailingIcon = { if (query.isNotEmpty()) IconButton(onClick = { query = "" }) { Icon(Icons.Rounded.Close, "清空搜索") } })
             }
             item {
-                if (query.isBlank()) {
+                if (query.isBlank() && !trash) {
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        IconButton(onClick = { month = month.minusMonths(1); day = null }) { Icon(Icons.Rounded.ChevronLeft, "上个月") }
-                        TextButton(onClick = {
-                            val selected = day ?: month.atDay(1)
-                            DatePickerDialog(context, { _, year, m, d ->
-                                val chosen = LocalDate.of(year, m + 1, d)
-                                day = chosen; month = YearMonth.from(chosen)
-                            }, selected.year, selected.monthValue - 1, selected.dayOfMonth).apply {
-                                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE); show()
-                            }
-                        }) { Text(day?.toString() ?: "${month.year} 年 ${month.monthValue} 月") }
-                        IconButton(onClick = { month = month.plusMonths(1); day = null }) { Icon(Icons.Rounded.ChevronRight, "下个月") }
+                        IconButton(onClick = { month = month.minusMonths(1); day = null }) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft, "上个月") }
+                        TextButton(onClick = { pickDate = true }) { Text(day?.toString() ?: "${month.year} 年 ${month.monthValue} 月") }
+                        IconButton(onClick = { month = month.plusMonths(1); day = null }) { Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "下个月") }
                     }
                     if (day != null) TextButton(onClick = { day = null }) { Text("显示整月") }
                 }
-                Text(if (query.isNotBlank()) "全部日期 · 找到 ${visible.size} 篇" else "${visible.size} 篇片段 · 按记录时间排列",
+                Text(if (trash || query.isNotBlank()) "全部日期 · 找到 ${visible.size} 篇" else "${visible.size} 篇片段 · 按记录时间排列",
                     style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             if (visible.isEmpty()) item {
@@ -259,7 +299,7 @@ private fun DiaryList(entries: List<DiaryEntry>, trash: Boolean, onTrash: () -> 
                     }
                 }
             }
-            visible.groupBy { it.date }.forEach { (date, dayEntries) ->
+            grouped.forEach { (date, dayEntries) ->
                 item(key = "date:$date") {
                     Text(LocalDate.parse(date).format(DateTimeFormatter.ofPattern("yyyy 年 M 月 d 日 · EEEE", Locale.SIMPLIFIED_CHINESE)),
                         Modifier.padding(top = 10.dp, bottom = 2.dp), style = MaterialTheme.typography.labelLarge,
@@ -297,7 +337,7 @@ private fun DiaryList(entries: List<DiaryEntry>, trash: Boolean, onTrash: () -> 
             }
         }
         if (!trash) ExtendedFloatingActionButton(onClick = onCreate, modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp),
-            icon = { Icon(Icons.Rounded.EditNote, null) }, text = { Text("写一篇") },
+            icon = { Icon(WarmIcons.Diary, null) }, text = { Text("写一篇") },
             containerColor = MaterialTheme.colorScheme.primaryContainer, contentColor = MaterialTheme.colorScheme.onPrimaryContainer)
     }
 }
@@ -321,10 +361,10 @@ private fun DiaryEditor(entry: DiaryEntry, today: DayStats, repository: DiaryRep
                     Text("记录时间", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                         AssistChip(enabled = !readOnly, onClick = { momentPicker = "date" }, label = { Text(entry.date) },
-                            leadingIcon = { Icon(Icons.Rounded.CalendarToday, null, Modifier.size(18.dp)) })
+                            leadingIcon = { Icon(Icons.Rounded.DateRange, null, Modifier.size(18.dp)) })
                         AssistChip(enabled = !readOnly, onClick = { momentPicker = "time" },
                             label = { Text(entry.recordedTime, fontWeight = FontWeight.SemiBold) },
-                            leadingIcon = { Icon(Icons.Rounded.Schedule, null, Modifier.size(18.dp)) })
+                            leadingIcon = { Icon(WarmIcons.Clock, null, Modifier.size(18.dp)) })
                     }
                     Text("轻点可修改 · 24 小时制，编辑正文不会改变时间", style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -363,7 +403,7 @@ private fun DiaryEditor(entry: DiaryEntry, today: DayStats, repository: DiaryRep
         item {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 AssistChip(onClick = onPhotos, enabled = !readOnly && entry.photos.size < DiaryEntry.MAX_PHOTOS,
-                    label = { Text("照片 ${entry.photos.size}/6") }, leadingIcon = { Icon(Icons.Rounded.AddPhotoAlternate, null, Modifier.size(18.dp)) })
+                    label = { Text("照片 ${entry.photos.size}/6") }, leadingIcon = { Icon(WarmIcons.Photo, null, Modifier.size(18.dp)) })
                 AssistChip(onClick = { options = !options }, enabled = !readOnly,
                     label = { Text(if (options) "收起心情与标签" else "心情与标签") })
                 AssistChip(onClick = { prompt = listOf("今天有什么小事让你开心？", "有什么想对现在的自己说？", "今天最想记住的是哪一个瞬间？").random() },
@@ -394,7 +434,7 @@ private fun DiaryEditor(entry: DiaryEntry, today: DayStats, repository: DiaryRep
                 TextButton(enabled = entry.body.length < 99_900, onClick = {
                     val snapshot = "${today.date} · 专注 ${today.focusMillis / 60_000} 分钟，完成 ${today.focusCompletions} 轮。"
                     edit { it.copy(body = (it.body + if (it.body.isBlank()) snapshot else "\n\n$snapshot").take(100_000)) }
-                }) { Icon(Icons.Rounded.Timer, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("插入今日专注记录") }
+                }) { Icon(WarmIcons.Timer, null, Modifier.size(18.dp)); Spacer(Modifier.width(6.dp)); Text("插入今日专注记录") }
                 TextButton(onClick = { confirmTrash = true }) { Text("移入回收站") }
             }
         }
@@ -456,12 +496,13 @@ private fun DiaryPhoto(repository: DiaryRepository, id: String, modifier: Modifi
 }
 
 @Composable
-private fun BackupPasswordDialog(export: Boolean, busy: Boolean, onDismiss: () -> Unit, onSubmit: (CharArray) -> Unit) {
+private fun BackupPasswordDialog(export: Boolean, busy: Boolean, error: String, onDismiss: () -> Unit, onSubmit: (CharArray) -> Unit) {
     var password by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
     AlertDialog(onDismissRequest = onDismiss, title = { Text(if (export) "设置备份密码" else "输入备份密码") }, text = {
-        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(if (export) "使用 8–128 个字符，建议用较长且独立的密码。密码无法找回。" else "请输入创建此备份时设置的密码，不是手机锁屏密码。恢复不覆盖已有日记。")
+            if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             OutlinedTextField(password, { password = it.take(128) }, label = { Text("备份密码") }, enabled = !busy,
                 singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))
             if (export) OutlinedTextField(confirmation, { confirmation = it.take(128) }, label = { Text("再输入一次") }, enabled = !busy,

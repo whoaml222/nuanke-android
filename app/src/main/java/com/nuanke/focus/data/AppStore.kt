@@ -1,12 +1,15 @@
 package com.nuanke.focus.data
 
 import android.content.Context
+import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import java.time.LocalDate
 import com.nuanke.focus.diagnostics.ServiceDiagnostics
 import com.nuanke.focus.domain.DailyDurations
+import com.nuanke.focus.domain.TimeMath
+import com.nuanke.focus.focus.FocusPeriod
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -17,6 +20,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.retryWhen
@@ -62,6 +66,7 @@ class AppStore(context: Context) {
         } else false
     }.shareIn(writer, SharingStarted.Eagerly, replay = 1)
 
+    // Decode each changed value once on IO, even when the guard and several pages are observing.
     val snapshots: Flow<StoreSnapshot> = preferences.map { values ->
         StoreSnapshot(
             decode(values[Keys.rules], emptyList()),
@@ -69,7 +74,7 @@ class AppStore(context: Context) {
             decode(values[Keys.focus], FocusState()),
             decode(values[Keys.runtime], RuntimeState()),
         )
-    }
+    }.shareIn(writer, SharingStarted.Eagerly, replay = 1)
 
     private object Keys {
         val rules = stringPreferencesKey("rules")
@@ -78,35 +83,33 @@ class AppStore(context: Context) {
         val runtime = stringPreferencesKey("runtime")
     }
 
-    val rules: Flow<List<AppRule>> = preferences.map { preferences ->
-        decode(preferences[Keys.rules], emptyList())
-    }
-
-    val statsArchive: Flow<StatsArchive> = preferences.map { preferences ->
-        decode(preferences[Keys.stats], StatsArchive())
-    }
+    val rules: Flow<List<AppRule>> = snapshots.map { it.rules }.distinctUntilChanged()
+    val statsArchive: Flow<StatsArchive> = snapshots.map { it.archive }.distinctUntilChanged()
 
     val todayStats: Flow<DayStats> = combine(statsArchive, flow {
-        while (true) { emit(LocalDate.now().toString()); delay(1_000) }
-    }) { archive, today ->
+        while (true) {
+            val now = System.currentTimeMillis()
+            emit(LocalDate.now().toString())
+            delay((TimeMath.nextMidnightEpochMillis(now) - now).coerceIn(1, 60_000))
+        }
+    }.distinctUntilChanged()) { archive, today ->
         archive.days.firstOrNull { it.date == today } ?: DayStats(today)
-    }
+    }.distinctUntilChanged()
 
-    val focusState: Flow<FocusState> = preferences.map { preferences ->
-        decode(preferences[Keys.focus], FocusState())
-    }
+    val focusState: Flow<FocusState> = snapshots.map { it.focus }.distinctUntilChanged()
 
     /** Commands read the authoritative transaction state, never a possibly lagging UI replay. */
     suspend fun currentFocusState(): FocusState =
         decode(context.nuankeDataStore.data.first()[Keys.focus], FocusState())
 
-    val runtimeState: Flow<RuntimeState> = preferences.map { preferences ->
-        decode(preferences[Keys.runtime], RuntimeState())
-    }
+    val runtimeState: Flow<RuntimeState> = snapshots.map { it.runtime }.distinctUntilChanged()
 
     suspend fun upsertRule(rule: AppRule) {
         context.nuankeDataStore.edit { preferences ->
             val current: List<AppRule> = decode(preferences[Keys.rules], emptyList())
+            if (!rule.enabled || !rule.hasSameLimits(current.firstOrNull { it.packageName == rule.packageName })) {
+                preferences.replaceCooldown(rule.packageName, null)
+            }
             val updated = current.filterNot { it.packageName == rule.packageName } + rule
             preferences[Keys.rules] = json.encodeToString(updated.sortedBy { it.appLabel })
         }
@@ -116,6 +119,7 @@ class AppStore(context: Context) {
         context.nuankeDataStore.edit { preferences ->
             val current: List<AppRule> = decode(preferences[Keys.rules], emptyList())
             preferences[Keys.rules] = json.encodeToString(current.filterNot { it.packageName == packageName })
+            preferences.replaceCooldown(packageName, null)
         }
     }
 
@@ -133,64 +137,55 @@ class AppStore(context: Context) {
     }
 
     /** Commit statistics and timer state together; repeated transitions are idempotent. */
-    suspend fun commitFocus(expected: FocusState, next: FocusState, duration: Long = 0, completed: Boolean = false): Boolean {
+    suspend fun commitFocus(expected: FocusState, next: FocusState, periods: List<FocusPeriod>): Boolean {
         var accepted = false
         context.nuankeDataStore.edit { values ->
             val stored: FocusState = decode(values[Keys.focus], FocusState())
             if (stored != expected) return@edit
             var archive: StatsArchive = decode(values[Keys.stats], StatsArchive())
-            val end = minOf(System.currentTimeMillis(), expected.phaseEndsAtEpochMillis)
-            DailyDurations.split(end, duration).forEach { (date, millis) ->
-                archive = archive.updateDay(date) { it.copy(focusMillis = it.focusMillis + millis) }
+            for (period in periods) {
+                DailyDurations.split(period.end, period.millis).forEach { (date, millis) ->
+                    archive = archive.updateDay(date) { it.copy(focusMillis = it.focusMillis + millis) }
+                }
+                if (period.completed) {
+                    val date = java.time.Instant.ofEpochMilli((period.end - 1).coerceAtLeast(0))
+                        .atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString()
+                    archive = archive.updateDay(date) { it.copy(focusCompletions = it.focusCompletions + 1) }
+                }
             }
-            if (completed) {
-                val date = java.time.Instant.ofEpochMilli((expected.phaseEndsAtEpochMillis - 1).coerceAtLeast(0))
-                    .atZone(java.time.ZoneId.systemDefault()).toLocalDate().toString()
-                archive = archive.updateDay(date) { it.copy(focusCompletions = it.focusCompletions + 1) }
-            }
-            values[Keys.stats] = json.encodeToString(archive)
+            if (periods.isNotEmpty()) values[Keys.stats] = json.encodeToString(archive)
             values[Keys.focus] = json.encodeToString(next)
             accepted = true
         }
         return accepted
     }
 
-    suspend fun recordBlockedAttempt() = updateToday { day ->
-        day.copy(blockedAttempts = day.blockedAttempts + 1)
-    }
-
-    suspend fun recordFocusCompleted(elapsedMillis: Long) = updateToday { day ->
-        day.copy(
-            focusMillis = day.focusMillis + elapsedMillis.coerceAtLeast(0),
-            focusCompletions = day.focusCompletions + 1,
-        )
-    }
-
     suspend fun setFocusState(state: FocusState) {
         context.nuankeDataStore.edit { it[Keys.focus] = json.encodeToString(state) }
     }
 
-    suspend fun setCooldown(packageName: String, untilEpochMillis: Long) {
-        context.nuankeDataStore.edit { preferences ->
-            val current: RuntimeState = decode(preferences[Keys.runtime], RuntimeState())
-            val now = System.currentTimeMillis()
-            val updated = current.cooldowns
-                .filter { it.packageName != packageName && it.untilEpochMillis > now } +
-                Cooldown(packageName, untilEpochMillis)
-            preferences[Keys.runtime] = json.encodeToString(RuntimeState(updated))
+    /** A queued overlay write must not reinstate a cooldown for a changed or removed rule. */
+    suspend fun recordBlock(rule: AppRule, date: String, sessionUntil: Long?) {
+        context.nuankeDataStore.edit { values ->
+            val archive: StatsArchive = decode(values[Keys.stats], StatsArchive())
+            values[Keys.stats] = json.encodeToString(archive.updateDay(date) {
+                it.copy(blockedAttempts = it.blockedAttempts + 1)
+            })
+            if (sessionUntil != null) {
+                val rules: List<AppRule> = decode(values[Keys.rules], emptyList())
+                if (rule.enabled && rules.any { rule.hasSameLimits(it) }) {
+                    values.replaceCooldown(rule.packageName, sessionUntil)
+                }
+            }
         }
     }
 
-    private suspend fun updateToday(transform: (DayStats) -> DayStats) {
-        context.nuankeDataStore.edit { preferences ->
-            val archive: StatsArchive = decode(preferences[Keys.stats], StatsArchive())
-            val today = LocalDate.now().toString()
-            val current = archive.days.firstOrNull { it.date == today } ?: DayStats(today)
-            val retained = archive.days.filterNot { it.date == today }
-                .sortedByDescending { it.date }
-                .take(89)
-            preferences[Keys.stats] = json.encodeToString(StatsArchive(listOf(transform(current)) + retained))
-        }
+    private fun MutablePreferences.replaceCooldown(packageName: String, until: Long?) {
+        val previous: RuntimeState = decode(this[Keys.runtime], RuntimeState())
+        val now = System.currentTimeMillis()
+        val retained = previous.cooldowns.filter { it.packageName != packageName && it.untilEpochMillis > now }
+        val updated = if (until != null && until > now) retained + Cooldown(packageName, until) else retained
+        if (updated != previous.cooldowns) this[Keys.runtime] = json.encodeToString(RuntimeState(updated))
     }
 
     private inline fun <reified T> decode(raw: String?, fallback: T): T =

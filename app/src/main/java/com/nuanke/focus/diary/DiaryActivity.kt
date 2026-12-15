@@ -85,6 +85,7 @@ class DiaryActivity : ComponentActivity() {
     }
 
     internal fun lock() {
+        if (unlocked && editorId != null) (application as NuankeApplication).diary.retrySave()
         unlocked = false
         generation++
         cancellation?.cancel()

@@ -10,9 +10,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.shape.RoundedCornerShape
 
-val Terracotta = Color(0xFFE66F42)
+val Terracotta = Color(0xFFAD4925)
 val SunGold = Color(0xFFF3A63A)
-val Sage = Color(0xFF667A55)
+val Sage = Color(0xFF526743)
 val SageLight = Color(0xFF93A56B)
 val WarmCanvas = Color(0xFFFFF8F0)
 val WarmSurface = Color(0xFFFFFDF9)
@@ -38,7 +38,20 @@ private val LightColors = lightColorScheme(
 
 private val DarkColors = darkColorScheme(
     primary = Color(0xFFFFB59A),
+    onPrimary = Color(0xFF592008),
+    primaryContainer = Color(0xFF783419),
+    onPrimaryContainer = Color(0xFFFFDBCC),
     secondary = Color(0xFFBECBA4),
+    onSecondary = Color(0xFF253515),
+    secondaryContainer = Color(0xFF3A4D2D),
+    onSecondaryContainer = Color(0xFFE3EBCF),
+    background = Color(0xFF1C1916),
+    onBackground = Color(0xFFF4EAE1),
+    surface = Color(0xFF26211E),
+    onSurface = Color(0xFFF4EAE1),
+    surfaceVariant = Color(0xFF453C35),
+    onSurfaceVariant = Color(0xFFD7C6B9),
+    outline = Color(0xFFAE9C8E),
     tertiary = Color(0xFFFFC46B),
 )
 

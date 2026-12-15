@@ -7,7 +7,6 @@ import android.provider.Settings
 import androidx.core.content.FileProvider
 import androidx.core.net.toUri
 import com.nuanke.focus.BuildConfig
-import com.nuanke.focus.domain.Versioning
 import com.nuanke.focus.domain.UpdatePolicy
 import java.io.File
 import java.security.MessageDigest
@@ -16,12 +15,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.OkHttpClient
 import okhttp3.Request
 
@@ -54,36 +48,16 @@ class ManualUpdater(private val context: Context) {
             requireAllowedUrl(chain.request().url.toString())
             chain.proceed(chain.request())
         }.build()
-    private val json = Json { ignoreUnknownKeys = true }
 
     /** This is intentionally called only from the explicit Settings-screen button handler. */
     suspend fun checkLatest(): UpdateCheckResult = withContext(Dispatchers.IO) {
         runCatching {
             val endpoint = "https://api.github.com/repos/${BuildConfig.UPDATE_REPOSITORY}/releases/latest"
             val body = getText(endpoint, "application/vnd.github+json")
-            val root = json.parseToJsonElement(body).jsonObject
-            val tag = root.string("tag_name")
-            UpdatePolicy.requireVersion(tag.removePrefix("v"))
-            val assets = root["assets"]?.jsonArray ?: JsonArray(emptyList())
-            val apk = assets.findAsset { it.endsWith(".apk", ignoreCase = true) }
-                ?: error("最新发布中没有 APK 文件")
-            val sha = assets.findAsset { it.endsWith(".apk.sha256", ignoreCase = true) || it.endsWith(".sha256", ignoreCase = true) }
-                ?: error("最新发布中没有 SHA-256 校验文件")
-            val release = ReleaseInfo(
-                version = tag.removePrefix("v"),
-                title = root.string("name").ifBlank { tag },
-                notes = root.string("body"),
-                apkUrl = apk.second,
-                sha256Url = sha.second,
-            )
-            if (Versioning.isNewer(release.version, BuildConfig.VERSION_NAME)) {
-                UpdateCheckResult.Available(release)
-            } else {
-                UpdateCheckResult.UpToDate
-            }
+            ReleaseMetadata.parse(body)
         }.getOrElse {
             if (it is CancellationException) throw it
-            UpdateCheckResult.Error(it.message ?: "检查更新失败")
+            UpdateCheckResult.Error(ReleaseMetadata.errorMessage(it))
         }
     }
 
@@ -93,25 +67,26 @@ class ManualUpdater(private val context: Context) {
             UpdatePolicy.requireVersion(release.version)
             val updateDir = File(context.filesDir, "updates")
             check(updateDir.isDirectory || updateDir.mkdirs()) { "无法创建更新目录，请检查剩余空间" }
+            val cutoff = System.currentTimeMillis() - 24 * 60 * 60_000L
+            updateDir.listFiles()?.filter { it.isFile && it.name.startsWith("nuanke-") &&
+                it.extension == "apk" && it.lastModified() < cutoff }?.forEach { it.delete() }
             // No remote path components; separate downloads cannot overwrite one another.
             val output = File.createTempFile("nuanke-", ".apk", updateDir).also { partial = it }
-            val expected = HASH_PATTERN.find(getText(release.sha256Url, "text/plain"))
-                ?.value
-                ?.lowercase()
-                ?: error("SHA-256 文件格式不正确")
+            val expected = ReleaseMetadata.checksum(getText(release.sha256Url, "text/plain"), release.version)
             download(release.apkUrl, output)
             currentCoroutineContext().ensureActive()
             val actual = sha256(output)
-            check(actual == expected) { "下载文件的 SHA-256 不匹配" }
+            if (actual != expected) throw UpdateFailure("安装包校验未通过，已停止更新，请重新下载。")
             val candidate = apkCertificateDigests(output, release.version)
-            check(candidate.isNotEmpty() && candidate == installedCertificateDigests()) {
-                "更新包签名与当前安装的暖刻不一致"
+            if (candidate.isEmpty() || candidate != installedCertificateDigests()) {
+                throw UpdateFailure("安装包签名与当前暖刻不一致，已停止更新。请保留现有应用。")
             }
+            currentCoroutineContext().ensureActive()
             DownloadResult.Ready(output)
         }.getOrElse {
             partial?.delete()
             if (it is CancellationException) throw it
-            DownloadResult.Error(it.message ?: "下载或校验失败")
+            DownloadResult.Error(ReleaseMetadata.errorMessage(it))
         }
     }
 
@@ -129,18 +104,33 @@ class ManualUpdater(private val context: Context) {
         }
     }
 
-    private fun getText(url: String, accept: String): String {
+    // Runs on IO. Cancelling the Settings screen closes a stalled connection immediately.
+    private suspend fun <T> fetch(request: Request, metadata: Boolean, consume: (okhttp3.ResponseBody) -> T): T =
+        suspendCancellableCoroutine { continuation ->
+            val call = client.newCall(request)
+            if (metadata) call.timeout().timeout(20, java.util.concurrent.TimeUnit.SECONDS)
+            continuation.invokeOnCancellation { call.cancel() }
+            continuation.resumeWith(runCatching {
+                call.execute().use { response ->
+                    if (response.code == 403 || response.code == 429) {
+                        throw UpdateFailure("GitHub 暂时限制了请求次数，请稍后再试。")
+                    }
+                    if (!response.isSuccessful) throw UpdateFailure("GitHub 暂时无法提供更新（${response.code}），请稍后重试。")
+                    requireAllowedUrl(response.request.url.toString())
+                    consume(checkNotNull(response.body))
+                }
+            })
+        }
+
+    private suspend fun getText(url: String, accept: String): String {
         requireAllowedUrl(url)
         val request = Request.Builder()
             .url(url)
             .header("Accept", accept)
             .header("User-Agent", "Nuanke/${BuildConfig.VERSION_NAME}")
             .build()
-        client.newCall(request).execute().use { response ->
-            check(response.isSuccessful) { "GitHub 返回 ${response.code}" }
-            requireAllowedUrl(response.request.url.toString())
-            val body = response.body ?: error("GitHub 返回空内容")
-            return body.byteStream().use { input ->
+        return fetch(request, metadata = true) { body ->
+            body.byteStream().use { input ->
                 val bytes = input.readBytesLimited(4 * 1024 * 1024)
                 bytes.toString(Charsets.UTF_8)
             }
@@ -154,15 +144,13 @@ class ManualUpdater(private val context: Context) {
             .header("Accept", "application/octet-stream")
             .header("User-Agent", "Nuanke/${BuildConfig.VERSION_NAME}")
             .build()
-        client.newCall(request).execute().use { response ->
-            check(response.isSuccessful) { "下载失败：${response.code}" }
-            requireAllowedUrl(response.request.url.toString())
-            val body = response.body ?: error("下载内容为空")
+        val downloadContext = currentCoroutineContext()
+        fetch(request, metadata = false) { body ->
             output.outputStream().use { sink -> body.byteStream().use { input ->
                 val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                 var total = 0L
                 while (true) {
-                    currentCoroutineContext().ensureActive()
+                    downloadContext.ensureActive()
                     val read = input.read(buffer)
                     if (read < 0) break
                     total += read
@@ -227,17 +215,4 @@ class ManualUpdater(private val context: Context) {
 
     private fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
 
-    private fun JsonObject.string(key: String): String = this[key]?.jsonPrimitive?.content.orEmpty()
-
-    private fun JsonArray.findAsset(predicate: (String) -> Boolean): Pair<String, String>? =
-        mapNotNull { element ->
-            val asset = element.jsonObject
-            val name = asset.string("name")
-            val url = asset.string("browser_download_url")
-            if (name.isNotBlank() && url.isNotBlank()) name to url else null
-        }.firstOrNull { predicate(it.first) }
-
-    companion object {
-        private val HASH_PATTERN = Regex("(?i)\\b[0-9a-f]{64}\\b")
-    }
 }
