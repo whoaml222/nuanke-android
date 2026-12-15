@@ -79,6 +79,16 @@ class ServiceRuntimeTest {
         return runBlocking { task.await() }
     }
 
+    // DataStore commits before the service collects the new snapshot. A ready signal can
+    // refer to the previous replay, especially on fast CI runners.
+    private fun awaitRule(service: FocusGuardAccessibilityService, rule: AppRule) {
+        awaitMain {
+            ServiceDiagnostics.health.value.ready &&
+                ReflectionHelpers.getField<com.nuanke.focus.data.StoreSnapshot?>(service, "snapshot")
+                    ?.rules?.contains(rule) == true
+        }
+    }
+
     private fun event(service: FocusGuardAccessibilityService, pkg: String) {
         service.onAccessibilityEvent(AccessibilityEvent.obtain(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED).apply { packageName = pkg })
     }
@@ -116,7 +126,7 @@ class ServiceRuntimeTest {
         val service = controller.get()
         try {
             ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
-            awaitMain { ServiceDiagnostics.health.value.ready }
+            awaitRule(service, rule)
             event(service, rule.packageName)
             ReflectionHelpers.setField(service, "sessionElapsedMillis", 60_000L)
             ReflectionHelpers.callInstanceMethod<Unit>(service, "evaluateActivePackage")
@@ -172,7 +182,7 @@ class ServiceRuntimeTest {
         val service = controller.get()
         try {
             ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
-            awaitMain { ServiceDiagnostics.health.value.ready }
+            awaitRule(service, rule)
             event(service, rule.packageName)
             io { store.todayStats.first { it.blockedAttempts == before + 1 } }
             val overlay = ReflectionHelpers.getField<Any>(service, "overlay")
@@ -209,7 +219,7 @@ class ServiceRuntimeTest {
         val service = controller.get()
         try {
             ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
-            awaitMain { ServiceDiagnostics.health.value.ready }
+            awaitRule(service, rule)
             val overlayClass = Class.forName("com.nuanke.focus.monitor.BlockOverlay")
             val overlay = overlayClass.getDeclaredConstructor(android.accessibilityservice.AccessibilityService::class.java)
                 .apply { isAccessible = true }.newInstance(service)
@@ -243,7 +253,7 @@ class ServiceRuntimeTest {
         val controller = Robolectric.buildService(FocusGuardAccessibilityService::class.java).create()
         val service = controller.get()
         ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
-        awaitMain { ServiceDiagnostics.health.value.ready }
+        awaitRule(service, rule)
         event(service, rule.packageName)
         ReflectionHelpers.setField(service, "pendingUsageMillis", 2200L)
         controller.destroy()
