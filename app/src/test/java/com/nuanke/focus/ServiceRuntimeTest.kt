@@ -6,7 +6,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import com.nuanke.focus.data.AppRule
 import com.nuanke.focus.data.FocusPhase
@@ -223,22 +225,33 @@ class ServiceRuntimeTest {
             val overlayClass = Class.forName("com.nuanke.focus.monitor.BlockOverlay")
             val overlay = overlayClass.getDeclaredConstructor(android.accessibilityservice.AccessibilityService::class.java)
                 .apply { isAccessible = true }.newInstance(service)
-            val manager = ReflectionHelpers.getField<android.view.WindowManager>(overlay, "windowManager")
-            val broken = java.lang.reflect.Proxy.newProxyInstance(javaClass.classLoader, arrayOf(android.view.WindowManager::class.java)) { _, _, _ ->
-                throw IllegalArgumentException("test attachment failure")
+            val manager = ReflectionHelpers.getField<WindowManager>(overlay, "windowManager")
+            var attempts = 0
+            val broken = object : WindowManager by manager {
+                override fun addView(view: android.view.View, params: android.view.ViewGroup.LayoutParams) {
+                    attempts++
+                    throw IllegalArgumentException("test attachment failure")
+                }
             }
             ReflectionHelpers.setField(overlay, "windowManager", broken)
             ReflectionHelpers.setField(service, "overlay", overlay)
             event(service, rule.packageName)
             ReflectionHelpers.setField(service, "sessionElapsedMillis", 60_000L)
             ReflectionHelpers.callInstanceMethod<Unit>(service, "evaluateActivePackage")
+            assertEquals(1, attempts)
+            val retryAfter = ReflectionHelpers.getField<Long>(service, "retryOverlayAfter")
+            assertEquals(SystemClock.elapsedRealtime() + 5_000L, retryAfter)
             assertEquals(before, io { store.todayStats.first() }.blockedAttempts)
             assertNull(ReflectionHelpers.getField<Any?>(overlay, "view"))
             assertTrue(ServiceDiagnostics.health.value.connected)
-            val retryAfter = ReflectionHelpers.getField<Long>(service, "retryOverlayAfter")
-            assertTrue(retryAfter > android.os.SystemClock.elapsedRealtime())
+            assertTrue(retryAfter > SystemClock.elapsedRealtime())
             ReflectionHelpers.setField(overlay, "windowManager", manager)
-            ShadowSystemClock.advanceBy(Duration.ofSeconds(6))
+            // The guard uses Android elapsed time, independent of the coroutine scheduler.
+            ShadowSystemClock.advanceBy(Duration.ofMillis(retryAfter - SystemClock.elapsedRealtime() - 1))
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "evaluateActivePackage")
+            assertNull(ReflectionHelpers.getField<Any?>(overlay, "view"))
+            assertEquals(before, io { store.todayStats.first() }.blockedAttempts)
+            ShadowSystemClock.advanceBy(Duration.ofMillis(1))
             ReflectionHelpers.callInstanceMethod<Unit>(service, "evaluateActivePackage")
             assertNotNull(ReflectionHelpers.getField<Any?>(overlay, "view"))
             io { store.todayStats.first { it.blockedAttempts > before } }

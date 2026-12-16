@@ -20,9 +20,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Process-owned autosave queue survives Activity destruction. No diary text is ever logged. */
-class DiaryRepository internal constructor(private val context: Context, private val db: DiaryDatabase) {
+class DiaryRepository internal constructor(
+    private val context: Context,
+    private val db: DiaryDatabase,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+) {
     constructor(context: Context) : this(context, DiaryDatabase(context))
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mutex = Mutex()
     private val stateLock = Any()
     private val pending = linkedMapOf<String, DiaryEntry>()

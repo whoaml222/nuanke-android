@@ -6,7 +6,12 @@ import android.os.Bundle
 import android.view.WindowManager
 import androidx.compose.runtime.MutableState
 import com.nuanke.focus.diary.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.runBlocking
+import org.junit.After
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -22,7 +27,16 @@ import javax.crypto.KeyGenerator
 @Config(sdk = [28, 34], application = NuankeApplication::class)
 class DiaryRuntimeTest {
     private val app get() = RuntimeEnvironment.getApplication() as NuankeApplication
+    private val autosaves = SupervisorJob()
+    private val scope = CoroutineScope(autosaves + Dispatchers.IO)
+    private val repositoryDb = lazy { database() }
     private fun database(): DiaryDatabase = DiaryDatabase(app, KeyGenerator.getInstance("AES").apply { init(256) }.generateKey())
+
+    @After fun tearDown() = runBlocking {
+        // Stop delayed saves before closing the shared helper, including after assertion failures.
+        autosaves.cancelAndJoin()
+        if (repositoryDb.isInitialized()) repositoryDb.value.close()
+    }
 
     @Test fun `main to diary handoff keeps own activity visible until both stop`() {
         val main = Any()
@@ -57,8 +71,8 @@ class DiaryRuntimeTest {
     }
 
     @Test fun `rapid edits persist newest value and trash can restore`() = runBlocking {
-        val db = database()
-        val repo = DiaryRepository(app, db)
+        val db = repositoryDb.value
+        val repo = DiaryRepository(app, db, scope)
         repo.load()
         val id = repo.create()
         repeat(100) { value -> repo.edit(id) { it.copy(body = "draft-$value") } }
@@ -73,14 +87,14 @@ class DiaryRuntimeTest {
     }
 
     @Test fun `expired trash cleans only its own photos and permanent delete requires trash`() = runBlocking {
-        val db = database()
+        val db = repositoryDb.value
         val removedPhoto = java.util.UUID.randomUUID().toString()
         val keepPhoto = java.util.UUID.randomUUID().toString()
         val keep = DiaryEntry.create().copy(body = "keep", photos = listOf(keepPhoto))
         db.putPhoto(removedPhoto, byteArrayOf(1)); db.putPhoto(keepPhoto, byteArrayOf(2))
         db.write(DiaryEntry(photos = listOf(removedPhoto), deletedAt = System.currentTimeMillis() - DiaryEntry.TRASH_RETENTION))
         db.write(keep)
-        val repo = DiaryRepository(app, db)
+        val repo = DiaryRepository(app, db, scope)
         repo.load()
         assertEquals(listOf(keep), repo.entries.value)
         assertThrows(Exception::class.java) { db.photo(removedPhoto) }
@@ -92,8 +106,8 @@ class DiaryRuntimeTest {
     }
 
     @Test fun `save failure retains pending text and retry persists latest draft`() = runBlocking {
-        val db = database()
-        val repo = DiaryRepository(app, db)
+        val db = repositoryDb.value
+        val repo = DiaryRepository(app, db, scope)
         repo.load()
         val id = repo.create()
         repo.load()
@@ -111,8 +125,8 @@ class DiaryRuntimeTest {
     }
 
     @Test fun `backup merge never overwrites local diary and wrong password changes nothing`() = runBlocking {
-        val db = database()
-        val repo = DiaryRepository(app, db)
+        val db = repositoryDb.value
+        val repo = DiaryRepository(app, db, scope)
         repo.load()
         val id = repo.create()
         repo.edit(id) { it.copy(body = "local newer content") }
@@ -150,25 +164,25 @@ class DiaryRuntimeTest {
     }
 
     @Test fun `legacy time migrates durably once without changing date text or audit timestamps`() = runBlocking {
-        val db = database()
+        val db = repositoryDb.value
         val old = DiaryEntry(date = "2026-09-01", body = "keep original", createdAt = 1_790_735_000_000, updatedAt = 1_790_745_000_000)
         db.write(old) // A null time marks an older diary, regardless of JSON field presence.
-        val repo = DiaryRepository(app, db)
+        val repo = DiaryRepository(app, db, scope)
         repo.load()
         val migrated = db.entries().single()
         assertEquals(old.withRecordedTime(), migrated)
         assertNotNull(migrated.time)
-        val reopened = DiaryRepository(app, db)
+        val reopened = DiaryRepository(app, db, scope)
         reopened.load()
         assertEquals(migrated, reopened.entries.value.single())
     }
 
     @Test fun `failed migration does not expose partially migrated entries and can retry`() = runBlocking {
-        val db = database()
+        val db = repositoryDb.value
         val old = DiaryEntry(date = "2026-09-01", body = "untouched")
         db.write(old)
         db.writableDatabase.execSQL("CREATE TRIGGER reject_migration BEFORE INSERT ON entries BEGIN SELECT RAISE(ABORT, 'test failure'); END")
-        val repo = DiaryRepository(app, db)
+        val repo = DiaryRepository(app, db, scope)
         try { repo.load(); fail("expected migration failure") } catch (_: android.database.SQLException) { }
         assertTrue(repo.entries.value.isEmpty())
         assertEquals(old, db.entries().single())
@@ -195,8 +209,8 @@ class DiaryRuntimeTest {
     }
 
     @Test fun `manual recorded time persists across edits trash reload and backup restore`() = runBlocking {
-        val db = database()
-        val repo = DiaryRepository(app, db)
+        val db = repositoryDb.value
+        val repo = DiaryRepository(app, db, scope)
         repo.load()
         val id = repo.create()
         val createdAt = repo.entries.value.single().createdAt
@@ -216,7 +230,7 @@ class DiaryRuntimeTest {
         val file = java.io.File(app.cacheDir, "recorded-time.nkdiary").apply { writeBytes(bytes) }
         assertEquals(1, repo.restore(android.net.Uri.fromFile(file), "backup-password".toCharArray()))
         assertEquals(backed, db.entries().first { it.id == backed.id })
-        val reopened = DiaryRepository(app, db)
+        val reopened = DiaryRepository(app, db, scope)
         reopened.load()
         assertEquals("10:23", reopened.entries.value.first { it.id == id }.time)
     }
