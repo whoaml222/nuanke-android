@@ -10,6 +10,10 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
+import androidx.datastore.preferences.core.PreferenceDataStoreFactory
+import com.nuanke.focus.data.AppStore
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelAndJoin
 import com.nuanke.focus.data.AppRule
 import com.nuanke.focus.data.FocusPhase
 import com.nuanke.focus.data.FocusState
@@ -42,13 +46,29 @@ import org.robolectric.shadows.ShadowSystemClock
 import org.robolectric.util.ReflectionHelpers
 import java.time.Duration
 
+// Android's process-wide DataStore delegate outlives Robolectric's per-test application.
+// Use one real file and one IO lifetime per simulated process, shared by its services.
+class ServiceTestApplication : NuankeApplication() {
+    private val file by lazy { java.io.File(filesDir, "guard-${java.util.UUID.randomUUID()}.preferences_pb") }
+    private val lifetime = SupervisorJob()
+    override val store by lazy { openStore(lifetime) }
+
+    fun openStore(job: kotlinx.coroutines.Job): AppStore {
+        val scope = CoroutineScope(job + Dispatchers.IO)
+        val data = PreferenceDataStoreFactory.create(scope = scope) { file }
+        return AppStore(this, data, scope)
+    }
+
+    suspend fun closeStore() = lifetime.cancelAndJoin()
+}
+
 /** Framework-backed lifecycle/storage/overlay checks, not a substitute for a vivo device test. */
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [28, 34], application = NuankeApplication::class)
+@Config(sdk = [28, 34], application = ServiceTestApplication::class)
 class ServiceRuntimeTest {
     private val dispatcher = StandardTestDispatcher()
-    private val app get() = RuntimeEnvironment.getApplication() as NuankeApplication
+    private val app get() = RuntimeEnvironment.getApplication() as ServiceTestApplication
     private val store get() = app.store
 
     @Before fun before() {
@@ -59,6 +79,7 @@ class ServiceRuntimeTest {
     }
 
     @After fun after() {
+        runBlocking { app.closeStore() }
         Dispatchers.resetMain()
         ServiceDiagnostics.activityVisible(false)
     }
@@ -262,16 +283,26 @@ class ServiceRuntimeTest {
     @Test fun `guard teardown still commits its pending usage`() {
         val rule = AppRule("video.pending", "测试应用")
         io { store.upsertRule(rule) }
-        val before = io { store.todayStats.first() }.appUsageMillis[rule.packageName] ?: 0
         val controller = Robolectric.buildService(FocusGuardAccessibilityService::class.java).create()
         val service = controller.get()
-        ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
-        awaitRule(service, rule)
-        event(service, rule.packageName)
-        ReflectionHelpers.setField(service, "pendingUsageMillis", 2200L)
-        controller.destroy()
-        io { store.todayStats.first { (it.appUsageMillis[rule.packageName] ?: 0) >= before + 2200 } }
-        assertEquals(before + 2200, io { store.todayStats.first() }.appUsageMillis[rule.packageName])
+        try {
+            ReflectionHelpers.callInstanceMethod<Unit>(service, "onServiceConnected")
+            awaitRule(service, rule)
+            event(service, rule.packageName)
+            assertEquals(rule.packageName, ReflectionHelpers.getField<String>(service, "activePackage"))
+            ReflectionHelpers.setField(service, "pendingUsageMillis", 2200L)
+        } finally { controller.destroy() }
+        io {
+            store.statsArchive.first { archive -> archive.days.any { rule.packageName in it.appUsageMillis } }
+            app.closeStore()
+            val reopened = SupervisorJob()
+            try {
+                val saved = app.openStore(reopened).snapshots.first()
+                assertEquals(listOf(rule), saved.rules)
+                // A teardown near midnight can split the pending time across two dates.
+                assertEquals(2200L, saved.archive.days.sumOf { it.appUsageMillis[rule.packageName] ?: 0L })
+            } finally { reopened.cancelAndJoin() }
+        }
     }
 
     @Test fun `activity startup renders without a startup recovery report`() {

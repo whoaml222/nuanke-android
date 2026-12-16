@@ -1,6 +1,8 @@
 package com.nuanke.focus.data
 
 import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.MutablePreferences
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -38,11 +40,18 @@ data class StoreSnapshot(
     val runtime: RuntimeState,
 )
 
-class AppStore(context: Context) {
+class AppStore internal constructor(
+    context: Context,
+    private val dataStore: DataStore<Preferences>,
+    private val writer: CoroutineScope,
+) {
+    constructor(context: Context) : this(
+        context, context.applicationContext.nuankeDataStore, CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    )
+
     private val context = context.applicationContext
     private val json = Json { ignoreUnknownKeys = true }
     private val writes = Channel<suspend () -> Unit>(Channel.UNLIMITED)
-    private val writer = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     init {
         writer.launch {
@@ -58,7 +67,7 @@ class AppStore(context: Context) {
     /** Process-lifetime queue: service teardown cannot cancel an accepted write. */
     fun enqueue(operation: suspend () -> Unit) { check(writes.trySend(operation).isSuccess) }
 
-    private val preferences = this.context.nuankeDataStore.data.retryWhen { cause, _ ->
+    private val preferences = dataStore.data.retryWhen { cause, _ ->
         if (cause is Exception && cause !is CancellationException) {
             ServiceDiagnostics.error(this@AppStore.context, "读取本机记录", cause)
             delay(3_000)
@@ -100,12 +109,12 @@ class AppStore(context: Context) {
 
     /** Commands read the authoritative transaction state, never a possibly lagging UI replay. */
     suspend fun currentFocusState(): FocusState =
-        decode(context.nuankeDataStore.data.first()[Keys.focus], FocusState())
+        decode(dataStore.data.first()[Keys.focus], FocusState())
 
     val runtimeState: Flow<RuntimeState> = snapshots.map { it.runtime }.distinctUntilChanged()
 
     suspend fun upsertRule(rule: AppRule) {
-        context.nuankeDataStore.edit { preferences ->
+        dataStore.edit { preferences ->
             val current: List<AppRule> = decode(preferences[Keys.rules], emptyList())
             if (!rule.enabled || !rule.hasSameLimits(current.firstOrNull { it.packageName == rule.packageName })) {
                 preferences.replaceCooldown(rule.packageName, null)
@@ -116,7 +125,7 @@ class AppStore(context: Context) {
     }
 
     suspend fun deleteRule(packageName: String) {
-        context.nuankeDataStore.edit { preferences ->
+        dataStore.edit { preferences ->
             val current: List<AppRule> = decode(preferences[Keys.rules], emptyList())
             preferences[Keys.rules] = json.encodeToString(current.filterNot { it.packageName == packageName })
             preferences.replaceCooldown(packageName, null)
@@ -125,7 +134,7 @@ class AppStore(context: Context) {
 
     suspend fun addAppUsage(packageName: String, elapsedMillis: Long, endEpochMillis: Long = System.currentTimeMillis()) {
         if (elapsedMillis <= 0) return
-        context.nuankeDataStore.edit { preferences ->
+        dataStore.edit { preferences ->
             var archive: StatsArchive = decode(preferences[Keys.stats], StatsArchive())
             DailyDurations.split(endEpochMillis, elapsedMillis).forEach { (date, duration) ->
                 archive = archive.updateDay(date) { day ->
@@ -139,7 +148,7 @@ class AppStore(context: Context) {
     /** Commit statistics and timer state together; repeated transitions are idempotent. */
     suspend fun commitFocus(expected: FocusState, next: FocusState, periods: List<FocusPeriod>): Boolean {
         var accepted = false
-        context.nuankeDataStore.edit { values ->
+        dataStore.edit { values ->
             val stored: FocusState = decode(values[Keys.focus], FocusState())
             if (stored != expected) return@edit
             var archive: StatsArchive = decode(values[Keys.stats], StatsArchive())
@@ -161,12 +170,12 @@ class AppStore(context: Context) {
     }
 
     suspend fun setFocusState(state: FocusState) {
-        context.nuankeDataStore.edit { it[Keys.focus] = json.encodeToString(state) }
+        dataStore.edit { it[Keys.focus] = json.encodeToString(state) }
     }
 
     /** A queued overlay write must not reinstate a cooldown for a changed or removed rule. */
     suspend fun recordBlock(rule: AppRule, date: String, sessionUntil: Long?) {
-        context.nuankeDataStore.edit { values ->
+        dataStore.edit { values ->
             val archive: StatsArchive = decode(values[Keys.stats], StatsArchive())
             values[Keys.stats] = json.encodeToString(archive.updateDay(date) {
                 it.copy(blockedAttempts = it.blockedAttempts + 1)
