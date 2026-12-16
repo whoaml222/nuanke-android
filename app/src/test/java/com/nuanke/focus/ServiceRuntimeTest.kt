@@ -54,7 +54,7 @@ class ServiceTestApplication : NuankeApplication() {
     override val store by lazy { openStore(lifetime) }
 
     fun openStore(job: kotlinx.coroutines.Job): AppStore {
-        val scope = CoroutineScope(job + Dispatchers.IO)
+        val scope = CoroutineScope(job + Dispatchers.IO.limitedParallelism(1))
         val data = PreferenceDataStoreFactory.create(scope = scope) { file }
         return AppStore(this, data, scope)
     }
@@ -76,6 +76,9 @@ class ServiceRuntimeTest {
         ServiceDiagnostics.activityVisible(false)
         shadowOf(app.getSystemService(PowerManager::class.java)).setIsInteractive(true)
         shadowOf(app.getSystemService(KeyguardManager::class.java)).setKeyguardLocked(false)
+        // Finish the initial disk read before racing the first write against startup.
+        // This is a fresh test process, so even the first snapshot must be empty.
+        assertTrue(io { store.snapshots.first() }.rules.isEmpty())
     }
 
     @After fun after() {
@@ -105,6 +108,8 @@ class ServiceRuntimeTest {
     // DataStore commits before the service collects the new snapshot. A ready signal can
     // refer to the previous replay, especially on fast CI runners.
     private fun awaitRule(service: FocusGuardAccessibilityService, rule: AppRule) {
+        assertSame(app, service.application)
+        assertEquals(listOf(rule), io { store.rules.first { it.isNotEmpty() } })
         awaitMain {
             ServiceDiagnostics.health.value.ready &&
                 ReflectionHelpers.getField<com.nuanke.focus.data.StoreSnapshot?>(service, "snapshot")
