@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.0.0
+
+- New signed stable application with side-by-side migration via encrypted diary files. Retain previous installations until data is verified.
+- Opt-in daily encrypted backups, read-back checks, 30-day retention and manual export.
+- Simplified focus home, visible diary backup status, full-screen usage guard and a foreground GitHub update check.
+
+## 0.4.0
+
+- Replace the accessibility service with a user-started foreground service, usage events and an application overlay. Enable usage access and display over other apps in Settings, then start the guard.
+- Show separate access, running and sampling states. Stop from the notification, settings or reminder. A manual stop persists. Reopening the app can restore a previously requested guard.
+- Coalesce overlapping event queries, pause while locked or idle, and wait for a real foreground exit after a Home request. Keep the existing limits, cooldowns, focus data, diary and manual updater.
+
 ## 0.3.2
 
 - Restore elapsed focus and break phases against their scheduled boundaries. Credit study time to the correct local dates, reject duplicate transitions and use the Android notification countdown.

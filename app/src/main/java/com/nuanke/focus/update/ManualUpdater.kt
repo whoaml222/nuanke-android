@@ -49,7 +49,7 @@ class ManualUpdater(private val context: Context) {
             chain.proceed(chain.request())
         }.build()
 
-    /** This is intentionally called only from the explicit Settings-screen button handler. */
+    /** Foreground launch and explicit checks only. */
     suspend fun checkLatest(): UpdateCheckResult = withContext(Dispatchers.IO) {
         runCatching {
             val endpoint = "https://api.github.com/repos/${BuildConfig.UPDATE_REPOSITORY}/releases/latest"

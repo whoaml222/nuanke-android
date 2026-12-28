@@ -13,8 +13,8 @@ android {
         applicationId = "com.nuanke.focus"
         minSdk = 28
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.3.2"
+        versionCode = 14
+        versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
@@ -38,6 +38,7 @@ android {
 
     buildTypes {
         getByName("release") {
+            applicationIdSuffix = ".stable"
             // Keep the first physical-device hotfix unoptimized until the vivo
             // startup path has been validated with a real runtime stack trace.
             isMinifyEnabled = false
@@ -47,6 +48,15 @@ android {
                 "proguard-rules.pro",
             )
             signingConfig = signingConfigs.findByName("release")
+        }
+        // Private, side-by-side phone trial. Never publish this as an update for the stable ID.
+        create("preview") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".preview"
+            versionNameSuffix = "-preview"
+            isDebuggable = false
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
         }
     }
 
@@ -94,5 +104,5 @@ dependencies {
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
-    testImplementation("org.robolectric:robolectric:4.12.2")
+    testImplementation("org.robolectric:robolectric:4.16.1")
 }

@@ -18,6 +18,9 @@ internal class DiaryDatabase(context: Context, private val testKey: SecretKey? =
     private val json = Json { encodeDefaults = true }
     private val key: SecretKey by lazy { testKey ?: loadKey() }
 
+    fun sealBackupPassword(bytes: ByteArray) = DiaryCrypto.encrypt(bytes, key, "scheduled-backup")
+    fun openBackupPassword(bytes: ByteArray) = DiaryCrypto.decrypt(bytes, key, "scheduled-backup")
+
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE entries (id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL)")
         db.execSQL("CREATE TABLE photos (id TEXT PRIMARY KEY NOT NULL, payload BLOB NOT NULL)")

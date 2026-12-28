@@ -113,6 +113,11 @@ import com.nuanke.focus.data.FocusPhase
 import com.nuanke.focus.data.FocusState
 import com.nuanke.focus.focus.FocusTimerService
 import com.nuanke.focus.monitor.safetyPackages
+import com.nuanke.focus.monitor.GuardAccess
+import com.nuanke.focus.monitor.GuardDeadline
+import com.nuanke.focus.monitor.GuardNotifications
+import com.nuanke.focus.domain.usageLabel
+import com.nuanke.focus.monitor.UsageGuardService
 import com.nuanke.focus.diagnostics.ServiceDiagnostics
 import com.nuanke.focus.diagnostics.GuardHealth
 import com.nuanke.focus.ui.theme.NuankeTheme
@@ -239,28 +244,66 @@ private fun NuankeApp(store: AppStore, activity: ComponentActivity) {
         selectedTab = MainTab.entries.firstOrNull { it.name == destination && it != MainTab.DIARY } ?: MainTab.TODAY
     }
     val openDiary = { diaryLauncher.launch(Intent(context, com.nuanke.focus.diary.DiaryActivity::class.java)) }
-    var accessibilityEnabled by remember { mutableStateOf(isGuardEnabled(context)) }
+    var access by remember { mutableStateOf(GuardAccess.read(context)) }
     val guardHealth by ServiceDiagnostics.health.collectAsStateWithLifecycle()
+    val guardReady = access.granted && guardHealth.connected && guardHealth.ready &&
+        (guardHealth.observing || rules.none { it.enabled })
+    var pendingRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var requestedRelease by remember { mutableStateOf<ReleaseInfo?>(null) }
+    var checked by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
+    if (BuildConfig.BUILD_TYPE == "release") LaunchedEffect(activity) {
+        activity.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            if (!checked) {
+                val result = ManualUpdater(activity.applicationContext).checkLatest()
+                checked = true
+                if (result is UpdateCheckResult.Available) pendingRelease = result.release
+            }
+        }
+    }
+    pendingRelease?.let { release ->
+        AlertDialog(onDismissRequest = { pendingRelease = null },
+            title = { Text("发现暖刻 ${release.version}") },
+            text = { Text(release.notes.take(320), Modifier.verticalScroll(rememberScrollState())) },
+            confirmButton = { Button(onClick = {
+                pendingRelease = null
+                requestedRelease = release
+                selectedTab = MainTab.SETTINGS
+            }) { Text("下载并校验") } },
+            dismissButton = { TextButton(onClick = { pendingRelease = null }) { Text("稍后") } })
+    }
+    val openGuard = { selectedTab = MainTab.SETTINGS }
+
+    LaunchedEffect(activity) {
+        activity.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            access = GuardAccess.read(context)
+            if (GuardAccess.requested(context)) {
+                if (!access.granted) {
+                    stopGuard(context)
+                } else if (!ServiceDiagnostics.health.value.connected) {
+                    startGuard(context)
+                }
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         StartupCrashGuard.markStartupComplete(activity)
     }
 
-    LaunchedEffect(activity, focus.running, guardHealth.connected) {
+    LaunchedEffect(activity, focus.running) {
         activity.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
             if (focus.running && !FocusTimerService.active) {
                 launchSafely(context, "恢复专注") {
                     ContextCompat.startForegroundService(context, Intent(context, FocusTimerService::class.java))
                 }
             }
-            accessibilityEnabled = isGuardEnabled(context)
         }
     }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(title = { Text(if (selectedTab == MainTab.SETTINGS) "设置" else "暖刻") },
+            TopAppBar(title = { Text(if (selectedTab == MainTab.SETTINGS) "设置" else context.getString(R.string.app_name)) },
                 navigationIcon = { if (selectedTab == MainTab.SETTINGS) IconButton(onClick = { selectedTab = MainTab.TODAY }) { Icon(Icons.AutoMirrored.Rounded.ArrowBack, "返回") } },
                 actions = { if (selectedTab != MainTab.SETTINGS) IconButton(onClick = { selectedTab = MainTab.SETTINGS }) { Icon(Icons.Rounded.Settings, "设置") } },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background))
@@ -275,11 +318,11 @@ private fun NuankeApp(store: AppStore, activity: ComponentActivity) {
         },
     ) { padding ->
         when (selectedTab) {
-            MainTab.TODAY -> TodayScreen(padding, rules, today, focus, accessibilityEnabled && guardHealth.ready, draft, openDiary)
+            MainTab.TODAY -> TodayScreen(padding, rules, today, focus, guardReady, draft, openDiary, openGuard)
             MainTab.DIARY -> Unit
-            MainTab.RULES -> RulesScreen(padding, store, rules, today)
+            MainTab.RULES -> RulesScreen(padding, store, rules, today, guardReady, openGuard)
             MainTab.STATS -> StatsScreen(padding, rules, today, history.days)
-            MainTab.SETTINGS -> SettingsScreen(padding, accessibilityEnabled, guardHealth)
+            MainTab.SETTINGS -> SettingsScreen(padding, access, guardHealth, rules.any { it.enabled }, requestedRelease) { requestedRelease = null }
         }
     }
 }
@@ -315,9 +358,10 @@ private fun TodayScreen(
     rules: List<AppRule>,
     today: DayStats,
     focus: FocusState,
-    accessibilityEnabled: Boolean,
+    guardReady: Boolean,
     draft: FocusDraft,
     openDiary: () -> Unit,
+    openGuard: () -> Unit,
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     var task by draft.task
@@ -337,38 +381,29 @@ private fun TodayScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
-            Text("把这一刻，轻轻留给自己", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-            Text("暖刻陪你少刷一会儿，多完成一点点。", color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-        item {
-            OutlinedButton(onClick = openDiary, modifier = Modifier.fillMaxWidth()) {
-                Icon(WarmIcons.Diary, null)
-                Spacer(Modifier.size(8.dp))
-                Text("今天，有什么想留给自己？")
-            }
-        }
-        if (!accessibilityEnabled) {
-            item {
-                WarmCard(container = MaterialTheme.colorScheme.primaryContainer) {
-                    Text("应用守护未连接", fontWeight = FontWeight.Bold)
-                    Text("仍可计时和记录学习。若要拦截分心应用，请开启暖刻应用守护。")
-                    FilledTonalButton(onClick = { launchSafely(context, "打开辅助功能") { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } }) {
-                        Text("去系统设置开启")
+            WarmCard(container = MaterialTheme.colorScheme.secondaryContainer) {
+                val date = java.time.LocalDate.now()
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("${date.monthValue} 月 ${date.dayOfMonth} 日  ·  星期${"一二三四五六日"[date.dayOfWeek.value - 1]}",
+                        Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+                    Button(onClick = openDiary) {
+                        Icon(WarmIcons.Diary, null, Modifier.size(18.dp))
+                        Spacer(Modifier.size(6.dp))
+                        Text("写随记")
                     }
                 }
+                Text(durationLabel(today.focusMillis), style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+                Text("今日专注  ·  已完成 ${today.focusCompletions} 轮", style = MaterialTheme.typography.bodyMedium)
+                if (BuildConfig.BUILD_TYPE == "preview") Text("体验版的数据独立保存。")
             }
         }
-        item {
-            WarmCard {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier.size(50.dp).background(MaterialTheme.colorScheme.secondaryContainer, CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) { Icon(WarmIcons.Timer, contentDescription = null, tint = MaterialTheme.colorScheme.secondary) }
-                    Spacer(Modifier.size(14.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text("今日专注 · 完成 ${today.focusCompletions} 轮", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Text(durationLabel(today.focusMillis), style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+        if (!guardReady) {
+            item {
+                WarmCard(container = MaterialTheme.colorScheme.primaryContainer) {
+                    Text("应用守护尚未就绪", fontWeight = FontWeight.Bold)
+                    Text("计时和随记照常可用。开启应用守护后，超时会弹出提醒。")
+                    FilledTonalButton(onClick = openGuard) {
+                        Text("设置应用守护")
                     }
                 }
             }
@@ -378,7 +413,7 @@ private fun TodayScreen(
                 Text(if (focus.running) "这一轮正在生长" else "开始一个专注周期", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Spacer(Modifier.height(8.dp))
                 if (focus.running) {
-                    ActiveFocus(focus, accessibilityEnabled) {
+                    ActiveFocus(focus, guardReady) {
                         launchSafely(context, "结束专注") {
                             context.startService(Intent(context, FocusTimerService::class.java).setAction(FocusTimerService.ACTION_STOP))
                         }
@@ -425,7 +460,7 @@ private fun TodayScreen(
                         }
                     }
                     Spacer(Modifier.height(6.dp))
-                    val targets = if (accessibilityEnabled) rules.filter(AppRule::enabled).map(AppRule::packageName) else emptyList()
+                    val targets = if (guardReady) rules.filter(AppRule::enabled).map(AppRule::packageName) else emptyList()
                     val study = focusMinutes * rounds
                     val rest = breakMinutes * (rounds - 1)
                     Text("专注 $study 分钟" + if (rest > 0) " · 休息 $rest 分钟" else " · 单轮无休息",
@@ -595,7 +630,10 @@ private fun CustomFocusValueDialog(
 }
 
 @Composable
-private fun RulesScreen(padding: PaddingValues, store: AppStore, rules: List<AppRule>, today: DayStats) {
+private fun RulesScreen(
+    padding: PaddingValues, store: AppStore, rules: List<AppRule>, today: DayStats,
+    guardReady: Boolean, openGuard: () -> Unit,
+) {
     var deleting by remember { mutableStateOf<AppRule?>(null) }
     var chooseApp by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<AppRule?>(null) }
@@ -607,7 +645,12 @@ private fun RulesScreen(padding: PaddingValues, store: AppStore, rules: List<App
     ) {
         item {
             Text("限制清单", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-            Text("给容易停不下来的应用，预先约定一个边界。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (guardReady) {
+                Text("守护已启动 · 已启用 ${rules.count { it.enabled }} 个应用", color = MaterialTheme.colorScheme.secondary)
+            } else {
+                Text("可以先编辑清单，开启守护后才会计时和提醒。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = openGuard) { Text("设置应用守护") }
+            }
             Spacer(Modifier.height(12.dp))
             Button(onClick = { chooseApp = true }, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Rounded.Add, contentDescription = null)
@@ -648,7 +691,7 @@ private fun RulesScreen(padding: PaddingValues, store: AppStore, rules: List<App
                 }
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     val quota = if (limit > 0) " / ${rule.dailyLimitMinutes} 分钟" else ""
-                    Text("今日 ${durationLabel(used)}$quota", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                    Text("今日 ${usageLabel(used)}$quota", Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
                     IconButton(onClick = { editing = rule }) { Icon(Icons.Rounded.Edit, contentDescription = "编辑") }
                     IconButton(onClick = { deleting = rule }) {
                         Icon(Icons.Rounded.Delete, contentDescription = "删除")
@@ -710,7 +753,7 @@ private fun StatsScreen(padding: PaddingValues, rules: List<AppRule>, today: Day
         item {
             Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    MetricCard("受限应用", durationLabel(totalUsage), MaterialTheme.colorScheme.primary, Modifier.weight(1f))
+                    MetricCard("受限应用", usageLabel(totalUsage), MaterialTheme.colorScheme.primary, Modifier.weight(1f))
                     MetricCard("拦截提醒", "${today.blockedAttempts} 次", MaterialTheme.colorScheme.secondary, Modifier.weight(1f))
                 }
                 Text(
@@ -754,7 +797,7 @@ private fun StatsScreen(padding: PaddingValues, rules: List<AppRule>, today: Day
                     AppInitial(label)
                     Spacer(Modifier.size(12.dp))
                     Text(label, Modifier.weight(1f), fontWeight = FontWeight.Medium)
-                    Text(durationLabel(millis), color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                    Text(usageLabel(millis), color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -772,12 +815,216 @@ private sealed interface UpdateUiState {
 }
 
 @Composable
-private fun SettingsScreen(padding: PaddingValues, accessibilityEnabled: Boolean, health: GuardHealth) {
+private fun GuardSettings(access: GuardAccess, health: GuardHealth, hasRules: Boolean) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val guardReady = accessibilityEnabled && health.connected && health.ready
+    var alerts by remember { mutableStateOf(GuardNotifications.alertsEnabled(context)) }
+    var exact by remember { mutableStateOf(GuardDeadline.canUseAlarm(context)) }
+    var showTimer by remember { mutableStateOf(GuardAccess.showTimer(context)) }
+    var restricted by remember { mutableStateOf(false) }
+    val notice = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
+        alerts = GuardNotifications.alertsEnabled(context)
+    }
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    LaunchedEffect(lifecycle, health.connected) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            alerts = GuardNotifications.alertsEnabled(context)
+            exact = GuardDeadline.canUseAlarm(context)
+            restricted = context.getSystemService(android.app.ActivityManager::class.java).isBackgroundRestricted
+        }
+    }
+    val status = when {
+        !access.granted -> "还需要授权"
+        !health.connected -> "守护已停止"
+        !health.ready -> "正在读取限制清单"
+        !hasRules -> "守护待命 · 暂无启用的规则"
+        restricted -> "系统限制了后台运行"
+        health.longestGapMillis >= 10_000L -> "守护运行中 · 检测到后台延迟"
+        !health.observing -> "正在等待系统使用记录"
+        health.lastEventMillis == 0L -> "已开始检查 · 等待应用切换"
+        else -> "守护运行中"
+    }
+    WarmCard {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Icon(if (health.observing && access.granted && !restricted && health.longestGapMillis < 10_000L) Icons.Rounded.CheckCircle else WarmIcons.Shield,
+                contentDescription = null, tint = MaterialTheme.colorScheme.secondary)
+            Column(Modifier.weight(1f)) {
+                Text("应用守护", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                Text(status, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.secondary)
+            }
+        }
+        Text("解锁后识别应用切换。到点提醒，确认后返回桌面。无需无障碍权限。",
+            style = MaterialTheme.typography.bodyMedium)
+        HorizontalDivider()
+        GuardPermission("查看使用情况", "识别正在使用的应用，只统计限制清单", access.usage,
+            Settings.ACTION_USAGE_ACCESS_SETTINGS)
+        GuardPermission("显示悬浮窗", "在其他应用上层显示你的提醒", access.overlay,
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text("到点通知", fontWeight = FontWeight.Medium)
+                Text("可选，开启后到点也会发送通知", style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            TextButton(onClick = {
+                launchSafely(context, "打开通知设置") {
+                    context.startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName))
+                }
+            }) { Text(if (alerts) "已允许" else "去开启",
+                color = if (alerts) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary) }
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            GuardPermission("闹钟和提醒", "可选，让系统在到点时提醒暖刻复查", exact,
+                Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM)
+        }
+        health.issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        if (health.connected) {
+            if (hasRules && access.granted) {
+                HorizontalDivider()
+                Text(health.lastVisitMillis?.let { "最近一次连续使用 · ${usageLabel(it)}" }
+                    ?: "还没识别到受限应用", fontWeight = FontWeight.Medium)
+                health.lastReminder?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                if (health.timerProblem) {
+                    Text("悬浮计时未能显示，请检查悬浮窗设置。", color = MaterialTheme.colorScheme.error)
+                }
+                if (restricted || health.longestGapMillis > 5_000L) {
+                    val reason = if (restricted) "系统限制了后台运行。" else
+                        "两次检查最长间隔 ${usageLabel(health.longestGapMillis)}。"
+                    Text(reason + "请为「${context.getString(R.string.app_name)}」允许后台运行后重新自测。",
+                        style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
+                }
+                Text(health.testResult ?: "点自测后打开受限应用，观察右上角的 10 秒倒计时。自测不会开启冷静期。",
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface)
+                Button(
+                    onClick = {
+                        launchSafely(context, "守护自测") {
+                            val action = if (health.testing) UsageGuardService.ACTION_CANCEL_TEST else UsageGuardService.ACTION_TEST
+                            context.startService(Intent(context, UsageGuardService::class.java).setAction(action))
+                        }
+                    },
+                    enabled = health.ready,
+                    modifier = Modifier.fillMaxWidth(),
+                ) { Text(if (health.testing) "取消自测" else "10 秒自测") }
+            }
+            OutlinedButton(onClick = { stopGuard(context) }, modifier = Modifier.fillMaxWidth()) {
+                Text("停止守护")
+            }
+        } else {
+            Button(
+                enabled = access.granted,
+                onClick = {
+                    startGuard(context)
+                    if (Build.VERSION.SDK_INT >= 33 && ContextCompat.checkSelfPermission(
+                            context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                        notice.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth()
+            ) { Text("启动守护") }
+        }
+    }
+    WarmCard {
+        Text("后台计时", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.weight(1f)) {
+                Text("悬浮倒计时", fontWeight = FontWeight.Medium)
+                Text("使用受限应用时显示剩余时间。10 秒自测期间会自动显示。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Switch(checked = showTimer, onCheckedChange = {
+                GuardAccess.setShowTimer(context, it)
+                showTimer = it
+            })
+        }
+        Text("vivo 手机可在系统设置中搜索「后台耗电管理」，找到「${context.getString(R.string.app_name)}」，选择「允许后台高耗电」。这可能增加电量消耗。",
+            style = MaterialTheme.typography.bodyMedium)
+        OutlinedButton(onClick = {
+            launchSafely(context, "打开电池设置") {
+                try {
+                    context.startActivity(Intent(Intent.ACTION_POWER_USAGE_SUMMARY))
+                } catch (_: RuntimeException) {
+                    context.startActivity(Intent(Settings.ACTION_SETTINGS))
+                }
+            }
+        }, modifier = Modifier.fillMaxWidth()) { Text("打开系统电池设置") }
+        (health.lastDelivery ?: health.lastAlarm)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+        if (health.longestGapMillis > 5_000L) {
+            Text("最长检查间隔 ${usageLabel(health.longestGapMillis)} · 最慢读取 ${health.longestReadMillis} 毫秒",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+    }
+}
+
+@Composable
+private fun GuardPermission(title: String, detail: String, granted: Boolean, action: String) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text(title, fontWeight = FontWeight.Medium)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        TextButton(onClick = {
+            launchSafely(context, title) {
+                val pkg = "package:${context.packageName}".toUri()
+                try {
+                    context.startActivity(Intent(action, pkg))
+                } catch (_: RuntimeException) {
+                    try { context.startActivity(Intent(action)) }
+                    catch (_: RuntimeException) {
+                        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, pkg))
+                    }
+                }
+            }
+        }) { Text(if (granted) "已允许" else "去开启",
+            color = if (granted) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary) }
+    }
+}
+
+private fun stopGuard(context: Context) {
+    launchSafely(context, "停止守护") {
+        GuardAccess.remember(context, false)
+        val guard = Intent(context, UsageGuardService::class.java)
+        context.stopService(guard)
+    }
+}
+
+private fun startGuard(context: Context) {
+    launchSafely(context, "启动守护") {
+        check(GuardAccess.read(context).granted)
+        GuardAccess.remember(context, true)
+        try {
+            ContextCompat.startForegroundService(context, Intent(context, UsageGuardService::class.java))
+        } catch (error: RuntimeException) {
+            GuardAccess.remember(context, false)
+            throw error
+        }
+    }
+}
+
+@Composable
+private fun SettingsScreen(padding: PaddingValues, access: GuardAccess, health: GuardHealth, hasRules: Boolean,
+    requested: ReleaseInfo?, consumed: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val updater = remember { ManualUpdater(context.applicationContext) }
     val scope = rememberCoroutineScope()
     var updateState by remember { mutableStateOf<UpdateUiState>(UpdateUiState.Idle) }
+    val list = androidx.compose.foundation.lazy.rememberLazyListState()
+    fun download(release: ReleaseInfo) {
+        updateState = UpdateUiState.Downloading(release)
+        scope.launch {
+            updateState = when (val result = updater.downloadAndVerify(release)) {
+                is DownloadResult.Ready -> UpdateUiState.Ready(release, result.apk)
+                is DownloadResult.Error -> UpdateUiState.Error(result.message)
+            }
+        }
+    }
+    LaunchedEffect(Unit) {
+        requested?.let {
+            consumed()
+            download(it)
+            list.scrollToItem(4)
+        }
+    }
     fun checkForUpdates() {
         if (updateState == UpdateUiState.Checking) return
         updateState = UpdateUiState.Checking
@@ -791,37 +1038,25 @@ private fun SettingsScreen(padding: PaddingValues, accessibilityEnabled: Boolean
     }
 
     LazyColumn(
+        state = list,
         modifier = Modifier.fillMaxSize().padding(padding),
         contentPadding = PaddingValues(horizontal = 20.dp, vertical = 18.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         item {
             Text("权限与隐私", style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold)
-            Text("查看应用守护状态，或手动检查更新。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(if (BuildConfig.BUILD_TYPE == "preview") "请给「暖刻体验版」授权，原版无需改动。"
+                else "查看应用守护状态，或手动检查更新。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        item {
+            Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                GuardSettings(access, health, hasRules)
+            }
         }
         item {
             WarmCard {
-                Text("应用守护", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        if (guardReady) Icons.Rounded.CheckCircle else WarmIcons.Shield,
-                        contentDescription = null,
-                        tint = if (guardReady) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary,
-                    )
-                    Spacer(Modifier.size(8.dp))
-                    Text(when {
-                        !accessibilityEnabled -> "系统开关未开启，限制暂不生效"
-                        !health.connected -> "系统已授权，但守护服务未连接"
-                        !health.ready -> "守护已连接，正在加载规则"
-                        else -> "守护运行中，只识别前台应用包名"
-                    })
-                }
-                health.issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                OutlinedButton(
-                    onClick = { launchSafely(context, "打开辅助功能") { context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) } },
-                    modifier = Modifier.fillMaxWidth(),
-                ) { Text("打开辅助功能设置") }
-                Text("若开关自动关闭，可重新开启一次。仍有问题时请复制下方诊断。vivo 的自启动、后台高耗电管理也可能影响运行，请在系统应用设置中检查。无需恢复出厂设置。", style = MaterialTheme.typography.bodySmall)
+                Text("运行与诊断", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("若 vivo 清理了后台，请检查暖刻的自启动和后台耗电设置。系统可能延迟上报，部分页面会阻止悬浮窗。", style = MaterialTheme.typography.bodyMedium)
                 TextButton(onClick = {
                     launchSafely(context, "打开应用设置") {
                         context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:${context.packageName}".toUri()))
@@ -835,20 +1070,27 @@ private fun SettingsScreen(padding: PaddingValues, accessibilityEnabled: Boolean
                         Toast.makeText(context, "诊断已复制；不会自动上传", Toast.LENGTH_SHORT).show()
                     }
                 }, modifier = Modifier.fillMaxWidth()) { Text("复制本机诊断") }
-                Text("仅包含暖刻版本、连接状态和自身异常位置，不包含聊天、应用清单或学习内容。", style = MaterialTheme.typography.bodySmall)
+                Text("含版本、权限、运行状态、最近读取和切换时间及异常位置。不会复制应用清单、聊天或随记。", style = MaterialTheme.typography.bodySmall)
             }
         }
         item {
             WarmCard {
                 Text("隐私说明", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Text("应用守护不读取其他应用的聊天、文字、图片或控件内容。随记只保存你主动填写的内容和选取的照片，并在本机加密；不上传日记、账号或设备标识。学习和使用记录仅保存在本机。")
-                Text("关闭系统里的“暖刻应用守护”即可立即停止全部拦截。", color = MaterialTheme.colorScheme.secondary)
+                Text("点“停止守护”即可停止读取使用情况和拦截，也可在系统设置中撤回授权。", color = MaterialTheme.colorScheme.secondary)
             }
         }
-        item {
+        if (BuildConfig.BUILD_TYPE == "preview") {
+            item {
+                WarmCard {
+                    Text("独立体验版", fontWeight = FontWeight.Bold)
+                    Text("此版本不联网更新。原版的随记、规则和统计保留在原应用里。卸载体验版前，请先备份在这里新写的随记。")
+                }
+            }
+        } else item {
             WarmCard {
                 Text("更新", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Text("暖刻不会每天自动检查，也没有后台更新任务。只有你点击下面的按钮时才访问 GitHub。")
+                Text("打开正式版时自动检查 GitHub 新版本。没有后台轮询，下载和安装均由你确认。")
                 Text("当前版本 ${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.height(8.dp))
                 when (val state = updateState) {
@@ -861,15 +1103,7 @@ private fun SettingsScreen(padding: PaddingValues, accessibilityEnabled: Boolean
                         Text("已经是最新版本。", color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.Bold)
                         TextButton(onClick = ::checkForUpdates) { Text("再次检查") }
                     }
-                    is UpdateUiState.Available -> ReleaseCard(state.release) {
-                        updateState = UpdateUiState.Downloading(state.release)
-                        scope.launch {
-                            updateState = when (val result = updater.downloadAndVerify(state.release)) {
-                                is DownloadResult.Ready -> UpdateUiState.Ready(state.release, result.apk)
-                                is DownloadResult.Error -> UpdateUiState.Error(result.message)
-                            }
-                        }
-                    }
+                    is UpdateUiState.Available -> ReleaseCard(state.release) { download(state.release) }
                     is UpdateUiState.Downloading -> Text("正在下载并校验 ${state.release.version}…", color = MaterialTheme.colorScheme.secondary)
                     is UpdateUiState.Ready -> {
                         Text("校验通过，可以交给 Android 安装。", color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.Bold)
@@ -1085,8 +1319,6 @@ private fun loadLaunchableApps(context: Context): List<InstalledApp> {
         .sortedBy(InstalledApp::label)
         .toList()
 }
-
-private fun isGuardEnabled(context: Context): Boolean = ServiceDiagnostics.enabled(context)
 
 private inline fun launchSafely(context: Context, operation: String, block: () -> Unit) {
     try { block() } catch (error: RuntimeException) {

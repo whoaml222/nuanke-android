@@ -124,6 +124,36 @@ class DiaryRuntimeTest {
         assertEquals("latest unsaved draft", db.entries().single().body)
     }
 
+    @Test fun `daily password is protected and produces a portable archive`() = runBlocking {
+        val repo = DiaryRepository(app, repositoryDb.value, scope)
+        repo.load()
+        val id = repo.create()
+        repo.edit(id) { it.copy(body = "a saved entry") }
+        val password = "test-独立备份-123".toCharArray()
+        val token = repo.sealPassword(password)
+        assertNotEquals(token, repo.sealPassword(password))
+        assertArrayEquals(password, repo.openPassword(token))
+        val file = java.io.File(app.cacheDir, "daily.nkdiary")
+        repo.export(android.net.Uri.fromFile(file), repo.openPassword(token))
+        assertEquals(id, DiaryCrypto.restore(file.readBytes(), password).first.entries.single().id)
+        assertFalse(DailyBackup.enabled(app))
+        DailyBackup.runDue(app)
+        assertFalse(DailyBackup.enabled(app))
+    }
+
+    @Test fun `retention protects recent future malformed and replaced files`() {
+        val now = java.time.LocalDate.of(2026, 1, 5)
+        assertTrue(DailyBackup.expired(now.minusDays(30).toString(), now))
+        assertFalse(DailyBackup.expired(now.minusDays(29).toString(), now))
+        assertFalse(DailyBackup.expired(now.plusDays(2).toString(), now))
+        assertFalse(DailyBackup.expired("invalid", now))
+        val data = ByteArray(76000) { it.toByte() }
+        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(data)
+        assertTrue(DailyBackup.matchesBackup(data.inputStream(), digest))
+        data[0] = 1
+        assertFalse(DailyBackup.matchesBackup(data.inputStream(), digest))
+    }
+
     @Test fun `backup merge never overwrites local diary and wrong password changes nothing`() = runBlocking {
         val db = repositoryDb.value
         val repo = DiaryRepository(app, db, scope)

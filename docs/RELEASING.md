@@ -4,10 +4,10 @@ The stable update chain depends on one private release-signing key. Never commit
 
 ## Local signing
 
-The development workspace keeps the key under ignored `.local-signing/`. Its password is stored with Windows DPAPI (`Export-Clixml`), so only the same Windows account on this computer can decrypt it. Run:
+Version 1.0 uses a new application ID (`com.nuanke.focus.stable`) and signing identity. Keep older releases available. The local scripts expect a private PKCS12 file under the current account's local application data directory, with a Windows DPAPI protected password. Never place these files in the repository.
 
 ```powershell
-$env:JAVA_HOME='path-to-jdk-17'
+$env:JAVA_HOME='path-to-jdk-21'
 ./scripts/build-release.ps1
 ```
 

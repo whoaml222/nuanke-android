@@ -7,6 +7,9 @@ local.properties
 captures/
 *.jks
 *.keystore
+*.p12
+*.clixml
+*.nkdiary
 keystore.properties
 *.apk
 *.aab

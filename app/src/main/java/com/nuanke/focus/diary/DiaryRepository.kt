@@ -205,6 +205,21 @@ class DiaryRepository internal constructor(
         } finally { bitmap.recycle() }
     }
 
+    internal fun sealPassword(password: CharArray): String {
+        val bytes = java.nio.ByteBuffer.allocate(password.size * 2)
+        password.forEach { bytes.putChar(it) }
+        return try { android.util.Base64.encodeToString(db.sealBackupPassword(bytes.array()), android.util.Base64.NO_WRAP) }
+        finally { bytes.array().fill(0) }
+    }
+
+    internal fun openPassword(token: String): CharArray {
+        val bytes = db.openBackupPassword(android.util.Base64.decode(token, android.util.Base64.NO_WRAP))
+        return try {
+            val buffer = java.nio.ByteBuffer.wrap(bytes)
+            CharArray(bytes.size / 2) { buffer.char }
+        } finally { bytes.fill(0) }
+    }
+
     suspend fun export(uri: Uri, password: CharArray) = withContext(Dispatchers.IO) {
         try {
             mutex.withLock {

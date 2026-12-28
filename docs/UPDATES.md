@@ -1,8 +1,8 @@
-# Manual update protocol
+# Foreground update protocol
 
 暖刻 does not register periodic work, alarms, or background jobs for updates.
 
-1. The user taps “检查更新”.
+1. The new stable app checks on a fresh foreground launch or when the user taps “检查更新”. The legacy 0.3.x and preview installations require a separate first install and diary import.
 2. The app requests the latest public release metadata from `api.github.com`.
 3. If a newer version exists, the app shows version and release notes.
 4. Only after the user taps “下载更新” does it download the APK and its `.sha256` asset.

@@ -15,7 +15,13 @@
 
 - other apps' screen content, accessibility nodes, chats, keystrokes, unselected images/files, contacts, location, microphone, camera, advertising identifiers, or account credentials.
 
-The accessibility service declares `canRetrieveWindowContent=false` and does not call APIs that inspect the UI hierarchy.
+The guard does not use accessibility. Android usage access can expose app usage history. When enabled with active rules on an unlocked device, the guard normally checks recent app transitions once per second. A new observation looks back up to one minute to identify the current app. Subsequent reads cover the interval since the last successful query with ten seconds of overlap. After a delay of more than fifteen minutes it starts a new observation.
+
+On Android 15+ the guard normally asks for resume, pause, screen-off and lock events. For compatibility it may query by time range and filter locally, as it does on older devices. The reader immediately discards unrelated package names. No raw event log is stored. The guard saves daily totals for selected apps and a local on/off preference. In-memory diagnostics show the latest visit duration, longest check interval, reminder and self-test status without app names. Optional notifications show measured time and generic reminders without app names or custom text.
+
+The user separately grants display over other apps for reminders. The non-interactive countdown shows timing information during a self-test or when enabled in settings. Only tapping the confirmation on a real limit reminder requests Home. Stop from the notification, reminder or app settings.
+
+On Android 12 and later the user can optionally grant Alarms & reminders access for a system recheck at the next limit. The alarm carries only a numeric deadline to a private receiver. It does not run updates or upload data. The guard permissions are optional for the diary and standalone focus timer. The offline preview omits internet and package installation permissions.
 
 ## Private diary
 
@@ -33,4 +39,8 @@ Focus-start and focus-end reminders use Android's notification permission and a 
 
 ## Network behavior
 
-There is no telemetry, analytics, advertising, account sync, or scheduled version check. The only network feature is the manual GitHub Releases updater. It runs only after the user taps “检查更新” (and later “下载更新”). As with any HTTPS request, GitHub can observe standard connection metadata such as IP address, time, and user agent; 暖刻 sends no study history, app list, rules, or device identifiers.
+The stable app checks GitHub Releases on foreground startup and on request. Downloads require confirmation. GitHub sees standard connection metadata including IP address, time and version. No diary, study history, app list or device identifier is included. There is no scheduled update polling.
+
+## Optional daily backups
+
+Only after folder selection and password confirmation, the local scheduler can export encrypted archives without opening the diary UI. The password is wrapped with the diary's Android Keystore key. The folder grant, file URIs, dates and checksums stay local. A persisted job uses the boot permission for rescheduling. It does not start the app guard. After verifying a new copy, the app tries to remove unchanged automatic copies older than the latest 30 calendar days. Disabling clears the configuration and releases folder access. Existing files remain. Cloud folders are controlled by the selected provider.

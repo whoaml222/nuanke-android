@@ -121,6 +121,20 @@ private fun DiaryUnlocked(activity: DiaryActivity, repository: DiaryRepository, 
     var trash by remember { mutableStateOf(false) }
     val filters = remember(trash) { DiaryFilters() }
     var tools by remember { mutableStateOf(false) }
+    val app = activity.application as com.nuanke.focus.NuankeApplication
+    var backupStatus by remember { mutableStateOf(DailyBackup.status(app)) }
+    fun backupAction(action: suspend () -> Unit) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                action()
+                message = DailyBackup.status(app)
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (_: Exception) { message = "操作未完成，请检查文件夹授权、剩余空间和 64 MB 上限。" }
+            finally { busy = false; backupStatus = DailyBackup.status(app) }
+        }
+    }
     var deleteId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(loadAttempt) {
         loadFailure = false
@@ -170,7 +184,9 @@ private fun DiaryUnlocked(activity: DiaryActivity, repository: DiaryRepository, 
                     onTrash = { repository.edit(current.id) { it.copy(deletedAt = System.currentTimeMillis()) }; activity.editorId = null })
             }
         } else {
-            DiaryList(entries, trash, filters, onTrash = { trash = !trash }, onTools = { tools = true },
+            DiaryList(entries, trash, filters, backupStatus, onTrash = { trash = !trash }, onTools = {
+                if (!busy) { backupStatus = DailyBackup.status(app); tools = true }
+            },
                 onCreate = { runCatching { activity.editorId = repository.create() }.onFailure { message = "暂时无法新建，请检查空间或先备份。" } },
                 onOpen = { activity.editorId = it.id },
                 onRestore = { entry -> repository.edit(entry.id) { it.copy(deletedAt = null) } },
@@ -191,13 +207,31 @@ private fun DiaryUnlocked(activity: DiaryActivity, repository: DiaryRepository, 
     )
     if (tools) AlertDialog(onDismissRequest = { tools = false }, title = { Text("备份与隐私") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("日记和照片在本机加密保存，不上传。卸载或清除数据会丢失未备份的内容。")
-            Text("备份包含回收站，以独立密码加密。请妥善保管密码，暖刻无法找回。单个备份上限 64 MB。")
-            Text("恢复只添加本机不存在的日记，不覆盖已有内容。文件选择器若选了云盘，备份文件会由你选择的服务保存。")
-            OutlinedButton(onClick = { tools = false; activity.chooseBackup(true) }) { Text("创建加密备份") }
-            OutlinedButton(onClick = { tools = false; activity.chooseBackup(false) }) { Text("恢复加密备份") }
+            val enabled = DailyBackup.enabled(app)
+            Text(backupStatus, color = MaterialTheme.colorScheme.secondary, fontWeight = FontWeight.Bold)
+            Text("选一个手机本地文件夹，立即备份一次。之后每天自动保存，成功后清理 30 天前的自动副本。系统可能延后执行。", style = MaterialTheme.typography.bodyMedium)
+            if (enabled) Button(onClick = { tools = false; backupAction { DailyBackup.runDue(app, true) } },
+                modifier = Modifier.fillMaxWidth()) { Text("立即备份") }
+            FilledTonalButton(onClick = { tools = false; activity.chooseFolder() }, modifier = Modifier.fillMaxWidth()) {
+                Text(if (enabled) "更换文件夹或密码" else "开启每日备份")
+            }
+            if (enabled) TextButton(onClick = { tools = false; backupAction { DailyBackup.disable(app) } }) {
+                Text("关闭自动备份，保留已有文件")
+            }
+            HorizontalDivider()
+            Text("手动备份与迁移", fontWeight = FontWeight.Bold)
+            Text("含文字、照片与回收站，单份上限 64 MB。恢复仅添加缺少的随记。选云盘会由该服务保存文件。卸载前请先备份。", style = MaterialTheme.typography.bodySmall)
+            OutlinedButton(onClick = { tools = false; activity.chooseBackup(true) }, modifier = Modifier.fillMaxWidth()) { Text("创建加密备份") }
+            OutlinedButton(onClick = { tools = false; activity.chooseBackup(false) }, modifier = Modifier.fillMaxWidth()) { Text("恢复加密备份") }
         }
     }, confirmButton = { TextButton(onClick = { tools = false }) { Text("知道了") } })
+    activity.folderRequest?.let { folder ->
+        BackupPasswordDialog(true, busy, "", onDismiss = { if (!busy) activity.folderRequest = null },
+            automatic = true, onSubmit = { password ->
+                activity.folderRequest = null
+                backupAction { DailyBackup.configure(app, folder, password) }
+            })
+    }
     val document = activity.documentRequest
     var backupError by remember(document) { mutableStateOf("") }
     if (document != null) BackupPasswordDialog(document.first, busy, backupError,
@@ -227,7 +261,7 @@ private class DiaryFilters {
 }
 
 @Composable
-private fun DiaryList(entries: List<DiaryEntry>, trash: Boolean, filters: DiaryFilters, onTrash: () -> Unit, onTools: () -> Unit,
+private fun DiaryList(entries: List<DiaryEntry>, trash: Boolean, filters: DiaryFilters, backupStatus: String, onTrash: () -> Unit, onTools: () -> Unit,
     onCreate: () -> Unit, onOpen: (DiaryEntry) -> Unit, onRestore: (DiaryEntry) -> Unit, onDelete: (DiaryEntry) -> Unit) {
     var query by filters.query
     var month by filters.month
@@ -258,10 +292,24 @@ private fun DiaryList(entries: List<DiaryEntry>, trash: Boolean, filters: DiaryF
             item {
                 Surface(shape = RoundedCornerShape(24.dp), color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f)) {
                     Column(Modifier.fillMaxWidth().padding(20.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(if (trash) Icons.Rounded.Delete else WarmIcons.Diary, null, tint = MaterialTheme.colorScheme.secondary)
-                        Text(if (trash) "暂时收起的片段" else "把这一刻，留给自己", style = MaterialTheme.typography.titleLarge)
-                        Text(if (trash) "删除 30 天后，下次打开随记时自动清理。" else "不必写得很好，一句话也值得留下。",
-                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(if (trash) Icons.Rounded.Delete else WarmIcons.Diary, null, tint = MaterialTheme.colorScheme.secondary)
+                            Spacer(Modifier.width(10.dp))
+                            Text(if (trash) "暂时收起的片段" else "把这一刻留给自己", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                        }
+                        if (trash) Text("删除 30 天后，下次打开随记时自动清理。")
+                        else {
+                            Text("共 ${entries.count { it.deletedAt == null }} 篇随记  ·  本机加密", style = MaterialTheme.typography.bodyMedium)
+                            Surface(onClick = onTools, shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.86f)) {
+                                Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Rounded.Lock, null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.secondary)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(backupStatus, Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+                                    Text("备份", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -496,12 +544,13 @@ private fun DiaryPhoto(repository: DiaryRepository, id: String, modifier: Modifi
 }
 
 @Composable
-private fun BackupPasswordDialog(export: Boolean, busy: Boolean, error: String, onDismiss: () -> Unit, onSubmit: (CharArray) -> Unit) {
+private fun BackupPasswordDialog(export: Boolean, busy: Boolean, error: String, onDismiss: () -> Unit, automatic: Boolean = false, onSubmit: (CharArray) -> Unit) {
     var password by remember { mutableStateOf("") }
     var confirmation by remember { mutableStateOf("") }
     AlertDialog(onDismissRequest = onDismiss, title = { Text(if (export) "设置备份密码" else "输入备份密码") }, text = {
         Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text(if (export) "使用 8–128 个字符，建议用较长且独立的密码。密码无法找回。" else "请输入创建此备份时设置的密码，不是手机锁屏密码。恢复不覆盖已有日记。")
+            if (automatic) Text("为每天自动保存，暖刻会用手机密钥加密保管密码。换机或重装后仍需输入此密码，旧文件继续使用原密码。")
+            Text(if (export) "使用 8–128 个字符，建议用较长且独立的密码。密码无法找回。" else "请输入创建此备份时设置的密码。恢复不覆盖已有日记。")
             if (error.isNotBlank()) Text(error, color = MaterialTheme.colorScheme.error)
             OutlinedTextField(password, { password = it.take(128) }, label = { Text("备份密码") }, enabled = !busy,
                 singleLine = true, visualTransformation = PasswordVisualTransformation(), keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password))

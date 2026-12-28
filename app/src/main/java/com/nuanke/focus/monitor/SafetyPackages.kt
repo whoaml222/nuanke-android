@@ -7,6 +7,9 @@ import android.telecom.TelecomManager
 /** Always leave system settings, Home, and the default phone reachable. */
 fun safetyPackages(context: Context): Set<String> = buildSet {
     add(context.packageName)
+    add("com.nuanke.focus")
+    add("com.nuanke.focus.stable")
+    add("com.nuanke.focus.preview")
     add("android")
     add("com.android.settings")
     add("com.android.systemui")

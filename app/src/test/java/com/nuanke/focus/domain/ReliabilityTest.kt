@@ -10,6 +10,14 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class ReliabilityTest {
+    @Test fun `usage labels expose actual seconds and never round up to a limit`() {
+        assertEquals("0 秒", usageLabel(0))
+        assertEquals("不足 1 秒", usageLabel(250))
+        assertEquals("59 秒", usageLabel(59_999))
+        assertEquals("1 分钟", usageLabel(60_000))
+        assertEquals("1 分 5 秒", usageLabel(65_721))
+    }
+
     @Test fun `clock counts subsecond switches without inventing suspended time`() {
         val clock = UsageClock()
         clock.reset(100)
@@ -18,6 +26,20 @@ class ReliabilityTest {
         assertEquals(0L, clock.tick(7000, true))
         assertEquals(1000L, clock.tick(8000, true))
         assertEquals(0L, clock.tick(1, true))
+    }
+
+    @Test fun `only a fully awake bounded gap on a stable wall clock can extend a session`() {
+        val first = ObservationTime(123_000, 12_000, 10_000)
+        val delayed = ObservationTime(183_000, 72_000, 70_000)
+        assertTrue(delayed.covers(first))
+        assertFalse(delayed.copy(uptime = 14_000).covers(first))
+        assertFalse(delayed.copy(wall = 5_000).covers(first))
+        assertFalse(delayed.copy(wall = 888_000).covers(first))
+        assertFalse(ObservationTime(1_123_000, 1_012_000, 1_010_000).covers(first))
+        val clock = UsageClock()
+        clock.reset(first.elapsed)
+        assertEquals(60_000L, clock.tick(delayed.elapsed, true, verifiedGap = true))
+        assertEquals(0L, clock.tick(delayed.elapsed + 22_000, false, verifiedGap = true))
     }
 
     @Test fun `usage is split at local midnight`() {

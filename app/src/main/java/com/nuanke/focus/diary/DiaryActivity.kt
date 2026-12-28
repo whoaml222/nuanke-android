@@ -31,6 +31,13 @@ class DiaryActivity : ComponentActivity() {
     internal var editorId by mutableStateOf<String?>(null)
     internal var photoRequest by mutableStateOf<Pair<String, List<android.net.Uri>>?>(null)
     internal var documentRequest by mutableStateOf<Pair<Boolean, android.net.Uri>?>(null)
+    internal var folderRequest by mutableStateOf<android.net.Uri?>(null)
+    private val folder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) {
+        folderRequest = it
+    }
+    internal fun chooseFolder() {
+        runCatching { folder.launch(null) }.onFailure { authMessage = "无法打开文件夹选择器。" }
+    }
     private var photoTarget: String? = null
     private var generation = 0
     private var cancellation: CancellationSignal? = null

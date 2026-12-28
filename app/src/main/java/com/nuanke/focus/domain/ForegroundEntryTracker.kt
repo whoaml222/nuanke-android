@@ -5,11 +5,7 @@ data class ForegroundEntry(
     val packageName: String,
 )
 
-/**
- * Converts noisy accessibility window events into real foreground-app entries.
- * Ignored packages never mutate state, so an accessibility overlay owned by
- * 暖刻 cannot make the restricted app look as if it was opened repeatedly.
- */
+/** A single reminder per real visit, independent of polling rate or activity changes. */
 class ForegroundEntryTracker(private val ignoredPackages: Set<String>) {
     private var activePackage: String? = null
     private var blockedPackageForEntry: String? = null
